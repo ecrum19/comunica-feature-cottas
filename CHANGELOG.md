@@ -12,9 +12,12 @@ All notable changes to this project will be documented in this file.
 * Federation benchmark harness in `performance/federation`
 
 ### Changed
-* Comunica dependencies are aligned with version `5.4.0`
+* Comunica dependencies are aligned with version `5.5.0`, and the engine configuration follows the 5.5 defaults (`config-default-v5-4-1.json`): merge and index nested-loop joins, the composite-file and service-executor source actors, union ordering, and sampled warm-up queries
 * All COTTAS sources share one DuckDB instance, each with its own connection, instead of one instance per file
 * A bound join picks the index whose leading components are constants before considering variables bound by the block
+
+### Fixed
+* Constants with astral characters now match both their raw and their `\U`-escaped spelling whatever N3 version is installed: N3 2.13 writes astral characters raw where N3 2.2 escaped them, which made a fresh install miss rows stored as `\UXXXXXXXX` escapes
 
 <a name="v5.3.0"></a>
 ## v5.3.0 - 2026-09-21

@@ -78,6 +78,9 @@ describe('CottasDocument', () => {
       [ '<urn:literal-backslash>', '<urn:astral>', '"a \\\\U0001f600"' ],
       [ '<urn:raw-control>', '<urn:control>', `"x${String.fromCodePoint(1)}"` ],
       [ '<urn:escaped-control>', '<urn:control>', '"x\\u0001"' ],
+      [ '<urn:raw-astral-iri>', '<urn:iri>', '<urn:o\u{1F600}>' ],
+      [ '<urn:escaped-astral-iri>', '<urn:iri>', '<urn:o\\U0001f600>' ],
+      [ '<urn:raw-delete>', '<urn:delete>', '"x\u007F"' ],
     ]);
     // The same three triples in three row orders, as the benchmark converter emits them.
     const triples: unknown[][] = [
@@ -206,7 +209,7 @@ describe('CottasDocument', () => {
 
   it('matches raw and escaped encodings of astral characters', async() => {
     const document = await openCottasDocument(encodingsPath, DF);
-    // N3 serializes astral characters as \U0001f600; COTTAS files usually store them raw.
+    // N3 2.2 serializes astral characters as \U0001f600 and N3 2.13 writes them raw; files hold either.
     const { bindings } = await document.searchBindings(
       BF,
       DF.variable('s'),
@@ -233,6 +236,36 @@ describe('CottasDocument', () => {
     );
     expect(bindings.map(binding => binding.get(DF.variable('s'))!.value).sort())
       .toEqual([ 'urn:escaped-control', 'urn:raw-control' ]);
+    await document.close();
+  });
+
+  it('matches raw and escaped encodings of astral characters in IRIs', async() => {
+    const document = await openCottasDocument(encodingsPath, DF);
+    const { bindings } = await document.searchBindings(
+      BF,
+      DF.variable('s'),
+      DF.namedNode('urn:iri'),
+      DF.namedNode('urn:o\u{1F600}'),
+      DF.defaultGraph(),
+      { offset: 0, limit: 10 },
+    );
+    expect(bindings.map(binding => binding.get(DF.variable('s'))!.value).sort())
+      .toEqual([ 'urn:escaped-astral-iri', 'urn:raw-astral-iri' ]);
+    await document.close();
+  });
+
+  it('matches a raw delete character whether or not N3 escapes it', async() => {
+    const document = await openCottasDocument(encodingsPath, DF);
+    // N3 2.2 writes U+007F raw and N3 2.13 writes \u007F.
+    const { bindings } = await document.searchBindings(
+      BF,
+      DF.variable('s'),
+      DF.namedNode('urn:delete'),
+      DF.literal('x\u007F'),
+      DF.defaultGraph(),
+      { offset: 0, limit: 10 },
+    );
+    expect(bindings.map(binding => binding.get(DF.variable('s'))!.value)).toEqual([ 'urn:raw-delete' ]);
     await document.close();
   });
 

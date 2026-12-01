@@ -47,15 +47,18 @@ export class CottasTermCodec {
   /**
    * List every COTTAS encoding that denotes `term`.
    *
-   * One RDF term has more than one legal encoding: N3 escapes astral characters that files usually
-   * store raw, and RDF 1.1 makes a simple literal the same term as an `xsd:string`-typed one.
-   * Comparing against a single serialization would silently drop solutions from files that use
-   * another spelling.
+   * One RDF term has more than one legal encoding: astral characters may be stored raw or as
+   * `\UXXXXXXXX` escapes, other characters raw or as `\uXXXX` escapes, and RDF 1.1 makes a simple
+   * literal the same term as an `xsd:string`-typed one. Comparing against a single serialization
+   * would silently drop solutions from files that use another spelling.
+   *
+   * The spellings are derived here rather than taken from N3: N3 2.2 escapes astral characters and
+   * N3 2.13 writes them raw, so relying on its writer would change which files match.
    */
   public encodings(term: RDF.Term): string[] {
     const serialized = this.serialize(term);
-    const unescaped = unescapeUnicode(serialized);
-    const encodings = unescaped === serialized ? [ serialized ] : [ serialized, unescaped ];
+    const raw = unescapeUnicode(serialized);
+    const encodings = [ ...new Set([ escapeAstral(raw), raw, serialized ]) ];
     if (term.termType === 'Literal' && !term.language && term.datatype.value === XSD_STRING) {
       return [ ...encodings, ...encodings.map(encoding => `${encoding}^^<${XSD_STRING}>`) ];
     }
@@ -146,6 +149,18 @@ function unescapeUnicode(value: string): string {
     /\\(?:U([\da-f]{8})|u([\da-f]{4})|(.))/gisu,
     (match, long: string | undefined, short: string | undefined) =>
       (long ?? short) === undefined ? match : String.fromCodePoint(Number.parseInt(long ?? short!, 16)),
+  );
+}
+
+/**
+ * Write astral characters as lowercase `\UXXXXXXXX` escapes, the spelling older N3 versions and
+ * many converters produce. An astral character is never part of an escape sequence, so this
+ * cannot change the meaning of the surrounding N-Triples text.
+ */
+function escapeAstral(value: string): string {
+  return value.replaceAll(
+    /[\u{10000}-\u{10FFFF}]/gu,
+    char => `\\U${char.codePointAt(0)!.toString(16).padStart(8, '0')}`,
   );
 }
 
