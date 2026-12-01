@@ -5,6 +5,11 @@ import { Parser, Writer } from 'n3';
 const TERM_PREFIX = '<urn:comunica:cottas:subject> <urn:comunica:cottas:predicate> ';
 const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
 
+/** How stored values are compared against one RDF term; see {@link CottasTermCodec.match}. */
+export type CottasTermMatch =
+  | { kind: 'exact'; encodings: string[] }
+  | { kind: 'language'; spellings: { lexical: string; folded: string }[] };
+
 /**
  * Translates between RDF/JS terms and the N-Triples strings a COTTAS file stores.
  *
@@ -42,40 +47,60 @@ export class CottasTermCodec {
   /**
    * List every COTTAS encoding that denotes `term`.
    *
-   * One RDF term has more than one legal encoding: N3 escapes astral characters that files usually
-   * store raw, and RDF 1.1 makes a simple literal the same term as an `xsd:string`-typed one.
-   * Comparing against a single serialization would silently drop solutions from files that use
-   * another spelling.
+   * One RDF term has more than one legal encoding: astral characters may be stored raw or as
+   * `\UXXXXXXXX` escapes, other characters raw or as `\uXXXX` escapes, and RDF 1.1 makes a simple
+   * literal the same term as an `xsd:string`-typed one. Comparing against a single serialization
+   * would silently drop solutions from files that use another spelling.
+   *
+   * The spellings are derived here rather than taken from N3: N3 2.2 escapes astral characters and
+   * N3 2.13 writes them raw, so relying on its writer would change which files match.
    */
   public encodings(term: RDF.Term): string[] {
     const serialized = this.serialize(term);
-    const unescaped = unescapeUnicode(serialized);
-    const encodings = unescaped === serialized ? [ serialized ] : [ serialized, unescaped ];
+    const raw = unescapeUnicode(serialized);
+    const encodings = [ ...new Set([ escapeAstral(raw), raw, serialized ]) ];
     if (term.termType === 'Literal' && !term.language && term.datatype.value === XSD_STRING) {
       return [ ...encodings, ...encodings.map(encoding => `${encoding}^^<${XSD_STRING}>`) ];
     }
     return encodings;
   }
 
-  /** Build a condition matching any encoding of `term`, pushed down into DuckDB. */
-  public condition(column: string, term: RDF.Term, addValue: (value: string) => string): string {
+  /**
+   * Describe how a stored value is compared against `term`.
+   *
+   * Most terms match by plain equality against one of their encodings. A language-tagged literal
+   * does not: language tags compare case-insensitively, so it matches a stored value that starts
+   * with its lexical form and equals one of its encodings once both are lowercased.
+   */
+  public match(term: RDF.Term): CottasTermMatch {
     const encodings = this.encodings(term);
     const language = term.termType === 'Literal' ? term.language : '';
     // The guard also rules out a base direction such as `@en--ltr`, where the tag is not the
     // final segment and slicing it off by length would cut into the direction instead.
     if (language && encodings.every(encoding => encoding.toLowerCase().endsWith(`@${language.toLowerCase()}`))) {
-      // Language tags compare case-insensitively. The prefix pins the lexical form exactly,
-      // so only the tag is left free to differ in case.
-      const clauses = encodings.map((encoding) => {
-        const lexical = addValue(encoding.slice(0, encoding.length - language.length));
-        const folded = addValue(encoding.toLowerCase());
-        return `(starts_with(${column}, ${lexical}) AND lower(${column}) = ${folded})`;
-      });
+      return {
+        kind: 'language',
+        spellings: encodings.map(encoding => ({
+          // The prefix pins the lexical form exactly, so only the tag is left free to differ in case.
+          lexical: encoding.slice(0, encoding.length - language.length),
+          folded: encoding.toLowerCase(),
+        })),
+      };
+    }
+    return { kind: 'exact', encodings };
+  }
+
+  /** Build a condition matching any encoding of `term`, pushed down into DuckDB. */
+  public condition(column: string, term: RDF.Term, addValue: (value: string) => string): string {
+    const match = this.match(term);
+    if (match.kind === 'language') {
+      const clauses = match.spellings.map(({ lexical, folded }) =>
+        `(starts_with(${column}, ${addValue(lexical)}) AND lower(${column}) = ${addValue(folded)})`);
       return `(${clauses.join(' OR ')})`;
     }
-    return encodings.length === 1 ?
-        `${column} = ${addValue(encodings[0])}` :
-        `${column} IN (${encodings.map(addValue).join(', ')})`;
+    return match.encodings.length === 1 ?
+        `${column} = ${addValue(match.encodings[0])}` :
+        `${column} IN (${match.encodings.map(addValue).join(', ')})`;
   }
 
   /** Parse complete N-Quads lines, expecting exactly `expected` statements. */
@@ -124,6 +149,18 @@ function unescapeUnicode(value: string): string {
     /\\(?:U([\da-f]{8})|u([\da-f]{4})|(.))/gisu,
     (match, long: string | undefined, short: string | undefined) =>
       (long ?? short) === undefined ? match : String.fromCodePoint(Number.parseInt(long ?? short!, 16)),
+  );
+}
+
+/**
+ * Write astral characters as lowercase `\UXXXXXXXX` escapes, the spelling older N3 versions and
+ * many converters produce. An astral character is never part of an escape sequence, so this
+ * cannot change the meaning of the surrounding N-Triples text.
+ */
+function escapeAstral(value: string): string {
+  return value.replaceAll(
+    /[\u{10000}-\u{10FFFF}]/gu,
+    char => `\\U${char.codePointAt(0)!.toString(16).padStart(8, '0')}`,
   );
 }
 
