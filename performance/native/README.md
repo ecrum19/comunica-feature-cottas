@@ -31,8 +31,9 @@ request.
 ## Results (final code)
 
 Measured on 2026-12-02 in a cloud sandbox with 4 vCPUs and 16 GB RAM, Node 22, the default
-`cacheSize` of 512 MB. `master` uses DuckDB; this branch the native backend. Every query instance
-returns the same results on both.
+`cacheSize` of 512 MB. `master` uses DuckDB; this branch the native backend, as of attempt 20 of the
+log (attempt 21 only affects joins with pushed bindings and moved no template here by more than 20%).
+Every query instance returns the same results on both.
 
 CI benchmarks with jbr (warm: a long-running endpoint, one warm-up round). Totals as the CI reports
 them, the mean time of each query template summed; medians over query instances.

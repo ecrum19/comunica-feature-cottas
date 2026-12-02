@@ -301,14 +301,7 @@ export class JoinExecutor {
    * chunk is cached, both cost about the same and the planner's choice stands.
    */
   private choose(step: number, inputs: SlotValue[][]): IPreparedPattern {
-    const prepared = this.steps[step];
-    const alternative = this.alternatives[step];
-    if (!alternative) {
-      return prepared;
-    }
-    // The run of constants is cheap to estimate; the scattered values are only estimated as far as needed.
-    const run = uncachedBytes(alternative, inputs, Number.POSITIVE_INFINITY);
-    return uncachedBytes(prepared, inputs, run) > run ? alternative : prepared;
+    return cheaperToRead(this.steps[step], this.alternatives[step], inputs);
   }
 
   /** The columns a run is read with, loading them if needed. */
@@ -427,6 +420,24 @@ function compareSlotValues(left: SlotValue, right: SlotValue): number {
   const leftText = String(left);
   const rightText = String(right);
   return leftText < rightText ? -1 : Number(leftText > rightText);
+}
+
+/**
+ * Of a step and its alternative led by its constants, the one that decodes fewer bytes not cached yet
+ * for a batch; see {@link JoinExecutor}. The planner counts patterns whose chunks are not cached this
+ * way, as counting reads the chunks a lookup would.
+ */
+export function cheaperToRead(
+  prepared: IPreparedPattern,
+  alternative: IPreparedPattern | undefined,
+  inputs: SlotValue[][],
+): IPreparedPattern {
+  if (!alternative) {
+    return prepared;
+  }
+  // The run of constants is cheap to estimate; the scattered values are only estimated as far as needed.
+  const run = uncachedBytes(alternative, inputs, Number.POSITIVE_INFINITY);
+  return uncachedBytes(prepared, inputs, run) > run ? alternative : prepared;
 }
 
 /** The most distinct values of a batch whose row groups are estimated; see {@link uncachedBytes}. */

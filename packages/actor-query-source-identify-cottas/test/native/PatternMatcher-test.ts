@@ -10,6 +10,8 @@ import { openCottasDocument } from '../../lib/CottasDocument';
 import { ChunkCache } from '../../lib/native/ChunkCache';
 import type { NativeCottasDocument } from '../../lib/native/NativeCottasDocument';
 import { PatternMatcher } from '../../lib/native/PatternMatcher';
+import type { SortedIndex } from '../../lib/native/SortedIndex';
+import { MissingChunk } from '../../lib/native/SortedIndex';
 import type { ColumnChunk } from '../../lib/parquet/ColumnChunk';
 
 const DF = new DataFactory<RDF.BaseQuad>();
@@ -135,6 +137,37 @@ describe('PatternMatcher', () => {
       const cold = await evaluate();
       expect(cold.subjects).toHaveLength(100);
       expect(cold.orders).toEqual(new Set([ 'pos' ]));
+    });
+
+    it('counts a pattern with pushed values in the run of its constants while they would decode more', async() => {
+      const cold = <NativeCottasDocument> await openCottasDocument(join(directory, 'spread.cottas'), DF, {
+        backend: 'native',
+        cache: new ChunkCache<ColumnChunk>(256 * 1024 * 1024),
+      });
+      const spog: SortedIndex = (<any> cold).matcher.indexes
+        .find(({ index }: { index: SortedIndex }) => index.order.join('') === 'spo').index;
+      // The subjects with the rare property, spread over every row group of spog.
+      const rows = Array.from({ length: 1000 }, (_, index) =>
+        new Map([[ 's', iri(`urn:s${String(index * 30).padStart(5, '0')}`) ]]));
+      // Cold, and again once the run of the constants is cached.
+      for (let round = 0; round < 2; round++) {
+        const lookups = jest.spyOn(PatternMatcher.prototype, 'tryRanges');
+        const cursor = await cold.openFilterJoin(new BindingsFactory(DF), [ patterns[1] ], rows);
+        const subjects: string[] = [];
+        for (let batch = await cursor.read(500); batch.length > 0; batch = await cursor.read(500)) {
+          subjects.push(...batch.map(bindings => bindings.get(v('s'))!.value));
+        }
+        await cursor.close();
+        const found = new Set(lookups.mock.calls
+          .filter((_call, call) => !(lookups.mock.results[call].value instanceof MissingChunk))
+          .map(([ prepared ]) => prepared.index.order.join('')));
+        lookups.mockRestore();
+        expect(subjects).toHaveLength(100);
+        // Planning counts the pattern, and the lookup reads it, in posg, decoding nothing of spog.
+        expect(found).toEqual(new Set([ 'pos' ]));
+        expect([ ...spog.file.meta.rowGroups.keys() ].some(group => spog.isCached(group, 's'))).toBe(false);
+      }
+      await cold.close();
     });
 
     it('keeps the planned index once everything is cached', async() => {

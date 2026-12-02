@@ -1,9 +1,10 @@
 import type { ICottasGraphOptions, ICottasJoinPattern } from '../CottasDocument';
 import type { CottasTermMatch } from '../CottasTerms';
 import type { CottasColumn } from '../parquet/ParquetMetadata';
+import { cheaperToRead } from './JoinExecutor';
 import type { IPreparedPattern, PatternMatcher } from './PatternMatcher';
-import type { LoadedChunks } from './SortedIndex';
-import { withChunks } from './SortedIndex';
+import type { IRowRange, LoadedChunks } from './SortedIndex';
+import { MissingChunk, withChunks } from './SortedIndex';
 
 /** A basic graph pattern ready to run: its patterns in evaluation order, each compiled for its turn. */
 export interface IJoinPlan {
@@ -54,8 +55,9 @@ export async function planJoin(
   }
   const loaded: LoadedChunks = new Map();
   const counts: number[] = [];
-  for (const prepared of alone) {
-    const ranges = await withChunks(chunks => matcher.tryRanges(prepared, [], chunks), loaded);
+  for (const [ index, prepared ] of alone.entries()) {
+    const ranges = await rangesAlone(matcher, prepared, loaded, () =>
+      matcher.prepare(patterns[index], options, slotOf, new Set(), constraints, true)!);
     counts.push(ranges.reduce((sum, range) => sum + range.end - range.start, 0));
   }
 
@@ -97,6 +99,26 @@ export async function planJoin(
     }
   }
   return { steps, alternatives, firstCount: counts[order[0]] };
+}
+
+/**
+ * The runs a pattern matches on its own. Where counting them would decode chunks, they are counted in
+ * the run of the pattern's constants instead when that decodes less, as a lookup would (see
+ * {@link cheaperToRead}): values pushed by bindings can be scattered over every row group.
+ */
+async function rangesAlone(
+  matcher: PatternMatcher,
+  prepared: IPreparedPattern,
+  loaded: LoadedChunks,
+  alternative: () => IPreparedPattern,
+): Promise<IRowRange[]> {
+  const cached = matcher.tryRanges(prepared, [], loaded);
+  if (!(cached instanceof MissingChunk)) {
+    return cached;
+  }
+  const other = alternative();
+  const counted = cheaperToRead(prepared, other.index === prepared.index ? undefined : other, [[]]);
+  return withChunks(chunks => matcher.tryRanges(counted, [], chunks), loaded);
 }
 
 /** The variable names of a pattern, in position order, each once. */

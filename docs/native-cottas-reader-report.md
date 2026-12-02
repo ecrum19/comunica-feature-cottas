@@ -14,7 +14,8 @@ the others only within the runs a search narrows into. Row groups are pruned on 
 bound component. Basic graph patterns are joined in the source by a pipelined index nested-loop join.
 Its first step is sorted by the next lookup key, so a star passes over an index once. Where two
 indexes are bound as far, a batch is looked up in whichever decodes fewer uncached bytes: the run of
-the constants, or the row groups of the values. A join is counted
+the constants, or the row groups of the values; the planner counts a pattern that way too unless its
+chunks are cached. A join is counted
 during the same evaluation that produces it. Blocks of pushed bindings are evaluated once per group, as
 DuckDB did with `VALUES`. Every attempt, kept or not, is in
 [the optimization log](../performance/native/optimization-log.md).
@@ -24,7 +25,8 @@ DuckDB did with `VALUES`. Every attempt, kept or not, is in
 search of microseconds.
 
 **Results.** CI benchmarks with jbr, warm, default settings, run locally for `master` (DuckDB) and this
-branch on the same files. The CI could not compare them: without a pull request it measures only the
+branch on the same files, before the last change (attempt 21), which only affects joins with pushed
+bindings and moved no template of these by more than 20%. The CI could not compare them: without a pull request it measures only the
 head, and its macOS jobs never start, which skips the performance jobs
 ([last run](https://github.com/ecrum19/comunica-feature-cottas/actions/runs/46867271434)). The
 federation suite runs the 20 WatDiv-10 templates on 5 layouts, one process per query (cold) or warm in
