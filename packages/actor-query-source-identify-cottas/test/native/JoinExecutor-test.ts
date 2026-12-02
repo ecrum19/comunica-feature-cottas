@@ -128,6 +128,67 @@ describe('JoinExecutor', () => {
     await document.close();
   });
 
+  it('opens a join together with its count, evaluating it once', async() => {
+    const document = await open(starPath);
+    const separate = await drain(await document.openJoin(BF, friendsOfFriends));
+    const run = jest.spyOn(JoinExecutor.prototype, 'solutions');
+    const { cursor, count } = await document.openCountedJoin(BF, friendsOfFriends);
+    await expect(count).resolves.toEqual({ totalCount: 27_000, hasExactCount: true });
+    const together = await drain(cursor, 1000);
+    expect(run).toHaveBeenCalledTimes(1);
+    run.mockRestore();
+    const text = (bindings: RDF.Bindings): string => [ ...bindings ]
+      .map(([ variable, term ]) => `${variable.value}=${term.value}`).sort().join(' ');
+    expect(together.map(text).sort()).toEqual(separate.map(text).sort());
+    await document.close();
+  });
+
+  it('estimates the count of a counted join beyond its budget, and still returns every solution', async() => {
+    const document = await open(starPath);
+    // Within the budget of work, but with more solutions than it allows.
+    const many = await document.openCountedJoin(BF, friendsOfFriends, {}, 10_000);
+    const estimate = await many.count;
+    expect(estimate.hasExactCount).toBe(false);
+    expect(estimate.totalCount).toBeGreaterThan(20_000);
+    expect(estimate.totalCount).toBeLessThan(35_000);
+    await expect(drain(many.cursor)).resolves.toHaveLength(27_000);
+    // Beyond the budget of work before the first solution.
+    const busy = await document.openCountedJoin(BF, friendsOfFriends, {}, 10);
+    await expect(busy.count).resolves.toMatchObject({ hasExactCount: false });
+    await expect(drain(busy.cursor)).resolves.toHaveLength(27_000);
+    await document.close();
+  });
+
+  it('reports a counted join closed before its count is known as estimated', async() => {
+    const document = await open(starPath);
+    const { cursor, count } = await document.openCountedJoin(BF, friendsOfFriends);
+    await cursor.close();
+    await expect(count).resolves.toMatchObject({ hasExactCount: false });
+    await expect(cursor.read(10)).resolves.toEqual([]);
+    await document.close();
+  });
+
+  it('opens a counted join that has no solutions, or can have none', async() => {
+    const document = await open(starPath);
+    // A graph this file has no column for.
+    for (const graph of [ DF.defaultGraph(), iri('urn:g') ]) {
+      const { cursor, count } = await document
+        .openCountedJoin(BF, [ patternOf(v('a'), iri('urn:missing'), v('b'), graph) ]);
+      await expect(count).resolves.toEqual({ totalCount: 0, hasExactCount: true });
+      await expect(drain(cursor)).resolves.toEqual([]);
+    }
+    await document.close();
+  });
+
+  it('fails the count and the cursor of a counted join whose evaluation fails', async() => {
+    const document = await open(nullsPath);
+    const { cursor, count } = await document.openCountedJoin(BF, [ patternOf(v('s'), iri('urn:p'), v('o')) ]);
+    await expect(count).rejects.toThrow('has a non-string or null');
+    await expect(cursor.read(10)).rejects.toThrow('has a non-string or null');
+    await cursor.close();
+    await document.close();
+  });
+
   it('hashes a step whose bound variables lead no index, once', async() => {
     const document = await open(starPath);
     // Who knows someone that likes thing 3: the second pattern binds only an object, and only spo exists.

@@ -6,6 +6,7 @@ import type {
   CottasDocument,
   ICottasBindingsResult,
   ICottasBoundSolution,
+  ICottasCountedJoin,
   ICottasCountResult,
   ICottasCursor,
   ICottasGraphOptions,
@@ -276,6 +277,72 @@ export class NativeCottasDocument implements CottasDocument {
     return this.cursor(plan, slotOf.size, solutions => this.toBindings(bindingsFactory, variables, slots, solutions));
   }
 
+  /**
+   * Open a join and count it in the same evaluation.
+   *
+   * The engine asks for the count of every join it opens, before it reads the join. Counting
+   * separately evaluated every join up to the counting budget twice, which cost a seventh of a warm
+   * WatDiv C3. Instead the join is evaluated ahead, its solutions kept, until it either ends, giving
+   * the exact count, or has done more than `budget` intermediate or final solutions of work, giving an
+   * estimate from its progress, as {@link countJoin} would. The cursor then returns the kept solutions
+   * and continues the same evaluation. At most about `budget` solutions are held at once.
+   *
+   * @param bindingsFactory Makes the bindings returned.
+   * @param patterns The join.
+   * @param options How graphs are matched.
+   * @param budget The work after which the count becomes an estimate.
+   */
+  public async openCountedJoin(
+    bindingsFactory: RDF.BindingsFactory,
+    patterns: ICottasJoinPattern[],
+    options: ICottasGraphOptions = {},
+    budget = COUNT_BUDGET,
+  ): Promise<ICottasCountedJoin> {
+    this.assertOpen();
+    const slotOf = slotsOf(patterns);
+    const plan = await planJoin(this.matcher, patterns, options, slotOf);
+    if (!plan) {
+      return { cursor: emptyCursor(), count: Promise.resolve({ totalCount: 0, hasExactCount: true }) };
+    }
+    const variables = this.joinVariables(slotOf);
+    const slots = [ ...slotOf.values() ];
+    const executor = new JoinExecutor(this.matcher, plan, slotOf.size);
+    const solutions = executor.solutions();
+    const ahead: SlotValue[][][] = [];
+    const count = (async(): Promise<ICottasCountResult> => {
+      const { progress } = executor;
+      while (progress.intermediate <= budget && progress.count <= budget) {
+        const batch = await solutions.next();
+        if (batch.done) {
+          // A cursor closed early ends the evaluation too, which leaves the count unfinished.
+          return executor.stopped ?
+              { totalCount: executor.estimate(), hasExactCount: false } :
+              { totalCount: progress.count, hasExactCount: true };
+        }
+        ahead.push(batch.value);
+      }
+      return { totalCount: executor.estimate(), hasExactCount: false };
+    })();
+    // The cursor only reads on once the count is known, so the two never advance the evaluation together.
+    async function* batches(): AsyncGenerator<SlotValue[][]> {
+      try {
+        await count;
+        for (let batch = ahead.shift(); batch; batch = ahead.shift()) {
+          yield batch;
+        }
+        for (let batch = await solutions.next(); !batch.done; batch = await solutions.next()) {
+          yield batch.value;
+        }
+      } finally {
+        // eslint-disable-next-line unicorn/no-useless-undefined -- the generator returns nothing.
+        await solutions.return(undefined);
+      }
+    }
+    const cursor = this.executorCursor(executor, batches(), batch =>
+      this.toBindings(bindingsFactory, variables, slots, batch));
+    return { cursor, count };
+  }
+
   public async openBoundJoin(
     bindingsFactory: RDF.BindingsFactory,
     patterns: ICottasJoinPattern[],
@@ -465,8 +532,16 @@ export class NativeCottasDocument implements CottasDocument {
   /** Stream a planned join through `decode`, closing it with the document. */
   private cursor<T>(plan: IJoinPlan, slotCount: number, decode: (solutions: SlotValue[][]) => T[]): ICottasCursor<T> {
     const executor = new JoinExecutor(this.matcher, plan, slotCount);
+    return this.executorCursor(executor, executor.solutions(), decode);
+  }
+
+  /** Stream the solutions of an executor through `decode`, closing it with the document. */
+  private executorCursor<T>(
+    executor: JoinExecutor,
+    batches: AsyncGenerator<SlotValue[][]>,
+    decode: (solutions: SlotValue[][]) => T[],
+  ): ICottasCursor<T> {
     this.executors.add(executor);
-    const batches = executor.solutions();
     let pending: T[] = [];
     let exhausted = false;
     let closed = false;

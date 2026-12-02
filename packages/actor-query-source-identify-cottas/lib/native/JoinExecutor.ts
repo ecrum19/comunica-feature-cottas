@@ -6,6 +6,8 @@ import { MissingChunk, withChunks } from './SortedIndex';
 
 /** Intermediate solutions are passed from one step to the next in batches of this many. */
 const BATCH_SIZE = 1024;
+/** The most solutions of the first step sorted at once; see {@link JoinExecutor}. */
+const SORT_SIZE = 262_144;
 /** A step that no index can look up by its bound variables is hashed if it matches at most this many rows. */
 const HASH_LIMIT = 1_000_000;
 /** The longest the executor runs without giving other work on the event loop a turn, in milliseconds. */
@@ -27,15 +29,16 @@ export interface IJoinCount {
   exact: boolean;
 }
 
-/** Progress of a count; see {@link JoinExecutor.count}. */
-interface ICountState {
-  budget: number;
+/** How far an evaluation or a count got; see {@link JoinExecutor.estimate}. */
+export interface IJoinProgress {
+  /** The solutions found so far. */
   count: number;
+  /** The solutions handed from one step to the next so far, a measure of the work done. */
   intermediate: number;
   /** Rows of the first step, and how many of them were looked at. */
   firstRows: number;
   firstProcessed: number;
-  /** The count and the first step's rows looked at, when its last batch was fully counted. */
+  /** The count and the first step's rows looked at, when its last batch was fully processed. */
   completedCount: number;
   completedFirst: number;
 }
@@ -52,13 +55,36 @@ interface ICountState {
  * Lookups run synchronously as long as the data they need is cached, and wait only to load it. The
  * executor gives the event loop a turn every few milliseconds, so one long join cannot stall other
  * cursors or a SPARQL endpoint.
+ *
+ * The solutions of the first step are sorted, up to {@link SORT_SIZE} at a time, by the value the
+ * second step looks up first. The first step comes in the order of its own index, which is rarely
+ * the order of the next one: the users of a star come out of `posg` grouped by age, and looked up in
+ * that order, every batch swept all row groups of `spog` holding users. Once those no longer fit in
+ * the cache, every batch decoded them all again (WatDiv-100 C3: 43 GB of decoded chunks for 658 MB
+ * of data). Sorted, the lookups of all later steps of a star sweep the index once. Results are a
+ * multiset, so their order does not matter.
  */
 export class JoinExecutor {
   private readonly matcher: PatternMatcher;
   private readonly steps: IPreparedPattern[];
   private readonly slotCount: number;
   private readonly hashTables: (IHashTable | null | undefined)[];
-  private counting: ICountState | undefined;
+  /** How far the evaluation got, tracked whether it counts or produces solutions. */
+  public readonly progress: IJoinProgress = {
+    count: 0,
+    intermediate: 0,
+    firstRows: 0,
+    firstProcessed: 0,
+    completedCount: 0,
+    completedFirst: 0,
+  };
+
+  /** Set while counting: the intermediate solutions after which counting stops. */
+  private budget: number | undefined;
+  /** The slot whose value the second step looks up first, by which the first step's solutions are sorted. */
+  private readonly sortSlot: number | undefined;
+  /** The first step's rows looked at when its sorted solutions handed on so far were found. */
+  private sortedProcessed = 0;
   private lastYield = performance.now();
   private closed = false;
 
@@ -67,11 +93,17 @@ export class JoinExecutor {
     this.steps = plan.steps;
     this.slotCount = slotCount;
     this.hashTables = Array.from({ length: plan.steps.length });
+    this.sortSlot = plan.steps[1]?.keys.find((key): key is number => typeof key === 'number');
   }
 
   /** Stop producing solutions. */
   public close(): void {
     this.closed = true;
+  }
+
+  /** Whether the executor was closed, or stopped counting, before it produced every solution. */
+  public get stopped(): boolean {
+    return this.closed;
   }
 
   /** All solutions, in batches. */
@@ -89,27 +121,27 @@ export class JoinExecutor {
    * still have solutions.
    */
   public async count(budget: number): Promise<IJoinCount> {
-    const state: ICountState = {
-      budget,
-      count: 0,
-      intermediate: 0,
-      firstRows: 0,
-      firstProcessed: 0,
-      completedCount: 0,
-      completedFirst: 0,
-    };
-    this.counting = state;
+    this.budget = budget;
     for await (const _ of this.solutions()) {
       // Nothing is yielded while counting.
     }
-    if (state.intermediate <= budget) {
-      return { count: state.count, exact: true };
-    }
-    // Only batches of the first step that were counted to the end give a fair rate of solutions per row.
-    const [ count, processed ] = state.completedFirst > 0 ?
-        [ state.completedCount, state.completedFirst ] :
-        [ state.count, Math.max(1, state.firstProcessed) ];
-    return { count: Math.max(1, Math.round(count * state.firstRows / processed)), exact: false };
+    return this.progress.intermediate <= budget ?
+        { count: this.progress.count, exact: true } :
+        { count: this.estimate(), exact: false };
+  }
+
+  /**
+   * Estimate the number of solutions of the whole join from the progress of an evaluation that
+   * stopped early, by extrapolating from the share of the first step's rows it processed. It is at
+   * least one, since the join may still have solutions.
+   */
+  public estimate(): number {
+    const { progress } = this;
+    // Only batches of the first step that were processed to the end give a fair rate of solutions per row.
+    const [ count, processed ] = progress.completedFirst > 0 ?
+        [ progress.completedCount, progress.completedFirst ] :
+        [ progress.count, Math.max(1, progress.firstProcessed) ];
+    return Math.max(1, Math.round(count * progress.firstRows / processed));
   }
 
   /**
@@ -121,7 +153,9 @@ export class JoinExecutor {
   private async* extend(step: number, inputs: SlotValue[][]): AsyncGenerator<SlotValue[][]> {
     const prepared = this.steps[step];
     const last = step === this.steps.length - 1;
-    const counting = this.counting;
+    const batchSize = step === 0 && this.sortSlot !== undefined ? SORT_SIZE : BATCH_SIZE;
+    const counting = this.budget !== undefined;
+    const progress = this.progress;
     let output: SlotValue[][] = [];
     for (const input of inputs) {
       if (this.closed) {
@@ -132,7 +166,7 @@ export class JoinExecutor {
         const key = probeKey(table.keyChecks, input);
         const rows = key === undefined ? undefined : table.rows.get(key);
         if (rows && counting && last) {
-          counting.count += rows.length;
+          progress.count += rows.length;
         } else if (rows) {
           for (const values of rows) {
             const solution = [ ...input ];
@@ -147,30 +181,30 @@ export class JoinExecutor {
       } else {
         const ranges = await this.ranges(step, input);
         for (const range of ranges) {
-          if (counting && step === 0) {
-            counting.firstRows += range.end - range.start;
+          if (step === 0) {
+            progress.firstRows += range.end - range.start;
           }
           const checks = range.exact ? prepared.residual : prepared.checks;
           if (counting && last && checks.length === 0) {
-            counting.count += range.end - range.start;
-            counting.firstProcessed += step === 0 ? range.end - range.start : 0;
+            progress.count += range.end - range.start;
+            progress.firstProcessed += step === 0 ? range.end - range.start : 0;
             continue;
           }
           const columns = await this.columns(prepared, range);
           for (let row = range.start; row < range.end; row++) {
-            if (counting && step === 0) {
-              counting.firstProcessed++;
+            if (step === 0) {
+              progress.firstProcessed++;
             }
             if (checks.length > 0 && !passes(checks, columns, row, input)) {
               continue;
             }
             if (counting && last) {
-              counting.count++;
+              progress.count++;
               continue;
             }
             output.push(this.extendSolution(prepared, input, columns, range, row));
-            if (output.length >= BATCH_SIZE) {
-              yield* this.handOn(step, output);
+            if (output.length >= batchSize) {
+              yield* this.handOnSorted(step, output);
               output = [];
               if (this.closed) {
                 return;
@@ -179,33 +213,52 @@ export class JoinExecutor {
           }
         }
       }
-      if (output.length >= BATCH_SIZE) {
-        yield* this.handOn(step, output);
+      if (output.length >= batchSize) {
+        yield* this.handOnSorted(step, output);
         output = [];
       }
       await this.yieldControl();
     }
     if (output.length > 0) {
+      yield* this.handOnSorted(step, output);
+    }
+  }
+
+  /** Pass solutions of a step on, first sorting those of the first step if they are sorted. */
+  private async* handOnSorted(step: number, output: SlotValue[][]): AsyncGenerator<SlotValue[][]> {
+    const slot = this.sortSlot;
+    if (step > 0 || slot === undefined) {
       yield* this.handOn(step, output);
+      return;
+    }
+    output.sort((left, right) => compareSlotValues(left[slot], right[slot]));
+    // Every row behind these solutions was looked at before the first is handed on, so the rows
+    // processed are attributed to the batches in proportion, for the estimate of a count.
+    const before = this.sortedProcessed;
+    const after = this.progress.firstProcessed;
+    for (let start = 0; start < output.length && !this.closed; start += BATCH_SIZE) {
+      const end = Math.min(output.length, start + BATCH_SIZE);
+      this.sortedProcessed = before + Math.round((after - before) * end / output.length);
+      yield* this.handOn(step, output.slice(start, end));
     }
   }
 
   /** Pass a batch of a step's solutions on: out of the join after the last step, else to the next. */
   private async* handOn(step: number, output: SlotValue[][]): AsyncGenerator<SlotValue[][]> {
+    const { progress } = this;
     if (step === this.steps.length - 1) {
+      progress.count += output.length;
       yield output;
     } else {
-      if (this.counting) {
-        this.counting.intermediate += output.length;
-        if (this.counting.intermediate > this.counting.budget) {
-          this.closed = true;
-          return;
-        }
+      progress.intermediate += output.length;
+      if (this.budget !== undefined && progress.intermediate > this.budget) {
+        this.closed = true;
+        return;
       }
       yield* this.extend(step + 1, output);
-      if (step === 0 && this.counting && !this.closed) {
-        this.counting.completedCount = this.counting.count;
-        this.counting.completedFirst = this.counting.firstProcessed;
+      if (step === 0 && !this.closed) {
+        progress.completedCount = progress.count;
+        progress.completedFirst = this.sortSlot === undefined ? progress.firstProcessed : this.sortedProcessed;
       }
     }
     await this.yieldControl();
@@ -341,4 +394,14 @@ function probeKey(keyChecks: RowCheck[], input: SlotValue[]): string | undefined
 /** Combine values into one unambiguous key; a single value is its own key. */
 function joinKey(values: string[]): string {
   return values.length === 1 ? values[0] : values.map(value => `${value.length}:${value}`).join('');
+}
+
+/**
+ * Order slot values for locality. Any consistent order serves, so a value left unbound compares as
+ * its name.
+ */
+function compareSlotValues(left: SlotValue, right: SlotValue): number {
+  const leftText = String(left);
+  const rightText = String(right);
+  return leftText < rightText ? -1 : Number(leftText > rightText);
 }

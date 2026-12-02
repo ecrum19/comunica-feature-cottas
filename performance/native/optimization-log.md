@@ -110,6 +110,20 @@ agree. No template is slower than `1.25 × DuckDB + 20 ms` warm.
 `subj2+nt` is dominated by Comunica loading the N-Triples part into its own store, about 2.5 s per query
 with either backend, which varies by ±10% between runs.
 
+## CI benchmarks, run locally (commit f4d892b)
+
+The CI's jbr configurations, run here one after the other for `master` (DuckDB) and this branch
+(native), on the same prepared files. Totals are what the CI reports (psbr: the mean time of each
+query template, summed); medians and the slowest template are over the mean time of each query
+instance. Every query instance returns the same results on both (WatDiv: result hashes; BSBM: result
+counts).
+
+| Benchmark | DuckDB total | native total | DuckDB median | native median | DuckDB slowest | native slowest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| WatDiv-10 | 2,565 ms | 293 ms | 77.2 ms | 4.0 ms | C3 708 ms | C3 214 ms |
+| BSBM-1k | 3,099 ms | 55 ms | 207 ms | 4.6 ms | Q8 973 ms | Q5 15.5 ms |
+| BSBM-10k | 4,895 ms | 346 ms | 280 ms | 10.1 ms | Q8 1,774 ms | Q5 114 ms |
+
 ## Attempts
 
 Warm times are medians of five runs in one process (`WARM=1`), on WatDiv-10 unless said otherwise.
@@ -129,3 +143,6 @@ CI numbers follow once a pull request run exists.
 | 10 | Building a cache key per chunk lookup is expensive (cold F4 on pred2: `peekChunk` 28 ms self, the key holds the file's path and is hashed anew each time) | Cache keys made once per row group and column | Interleaved, six rounds each: warm C3 median 180 → 159 ms; cold F4 on pred2 393 → 384 ms | yes |
 | 11 | `Array.from({ length })` in the term cache costs more than the lookups it prepares for (the same pattern cost 4 ms per chunk in attempt 7) | Term arrays filled by pushing | Interleaved, eight rounds each: warm C3 median 171 → 157 ms | yes |
 | 12 | BSBM-10k Q1 averages 503 ms in jbr against 157 ms for DuckDB, yet takes 5 ms warm: cold lookups of a second component load whole column chunks of every row group the leading run spans (cold Q1: 727 ms, 385 ms of it decompressing 28 chunks) | Before loading a chunk for a later component, the row group's statistics for that component must allow one of its keys, as DuckDB prunes on every column; a loaded chunk is searched without the check | Cold Q1: 727 → 329 ms (DuckDB 302 ms), 123 ms decompressing. Local jbr BSBM-10k, native: Q1 504 → 104 ms, Q5 123 → 114, Q7 75 → 51 (DuckDB 157, 359, 1,211). Warm C3 on WatDiv-10, eight interleaved rounds: median 158 → 148 ms | yes |
+| 13 | BSBM-10k thrashes the 512 MB cache (a replay of its 375 logged queries in one process: 16.2 s, against 6.1 s with 4 GB), possibly because strings are counted at two bytes per character where V8 stores ASCII in one | ASCII strings counted at one byte per character | Replay at 512 MB: 16.4 s, unchanged. Counting chunk loads instead: the log touches 644 MB of distinct decoded chunks, so it cannot fit in 512 MB; at 640 MB and more it takes 6.0–7.3 s with a peak RSS of 0.9 GB. No load is avoidable: one page per chunk means a lookup decodes the whole chunk | no; the default cache size is the plan's open question 10.4 |
+| 14 | Every join the engine opens is first counted, so joins within the 50,000 counting budget are evaluated twice (warm C3 on WatDiv-10: a budget of 1,000 instead takes 14% off) | `openCountedJoin`: the join is evaluated ahead, its solutions kept, until it ends (exact count) or exceeds the budget (estimate from its progress, as before); the cursor returns the kept solutions and continues the same evaluation. The DuckDB backend keeps `countJoin` and `openJoin` | Warm C3 on WatDiv-10, six interleaved rounds: median 152 → 141 ms | yes |
+| 15 | WatDiv-100 C3 takes 27.8 s in jbr against 6.0 s for DuckDB, because the star's first step comes from `posg` grouped by age, so every batch of lookups sweeps all `spog` row groups holding users; at 512 MB they do not fit, and the query decodes 43 GB of chunks for 658 MB of data (4 GB cache: 1.2–1.4 s) | The first step's solutions are sorted, up to 262,144 at a time, by the value the second step looks up first, so the lookups of the star sweep the index once | C3 on WatDiv-100 in one process, three runs at 512 MB: 40.8 / 19.0 / 18.7 s → 3.5 / 2.5 / 2.7 s, chunk loads 10,685 → 562. Warm C3 on WatDiv-10, six interleaved rounds: median 150 → 139 ms. jbr with attempt 14, totals: WatDiv-100 30,187 → 4,719 ms (DuckDB 9,368; C3 27.8 → 3.0 s), BSBM-10k 346 → 329, WatDiv-10 293 → 290, BSBM-1k 55 → 56 ms; peak RSS at most 1.11 GB | yes |

@@ -492,6 +492,40 @@ describe('CottasJoinIterator', () => {
     });
   });
 
+  it('should count and stream a join in one evaluation where the document can', async() => {
+    const count = jest.spyOn(cottasDocument, 'countJoin');
+    const open = jest.spyOn(cottasDocument, 'openJoin');
+    cottasDocument.openCountedJoin = async(...args: any[]) => ({
+      cursor: await cottasDocument.openJoin(...args),
+      count: Promise.resolve({ totalCount: 2, hasExactCount: true }),
+    });
+    const it = new CottasJoinIterator(cottasDocument, BF, chain, variables, {});
+    await expect(new Promise(resolve => it.getProperty('metadata', resolve))).resolves.toMatchObject({
+      cardinality: { type: 'exact', value: 2 },
+    });
+    await expect(it).toEqualBindingsStream([
+      BF.fromRecord({ x: DF.namedNode('a'), y: DF.namedNode('b'), z: DF.namedNode('c') }),
+      BF.fromRecord({ x: DF.namedNode('b'), y: DF.namedNode('c'), z: DF.namedNode('d') }),
+    ]);
+    expect(count).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('should propagate a failure to open a counted join', async() => {
+    const error = new Error('CottasJoinIterator-counted');
+    cottasDocument.openCountedJoin = async() => {
+      throw error;
+    };
+    const it = new CottasJoinIterator(cottasDocument, BF, chain, variables, { autoStart: false });
+    await expect(new Promise((resolve, reject) => {
+      it.on('error', reject);
+      it.on('end', resolve);
+      it.on('data', () => {
+        // Drain.
+      });
+    })).rejects.toBe(error);
+  });
+
   it('should propagate a cardinality failure', async() => {
     const error = new Error('CottasJoinIterator-count');
     cottasDocument.setError(error);

@@ -42,6 +42,12 @@ export interface ICottasCursor<T> {
 /** A live cursor over a pushed-down join. */
 export type ICottasJoinCursor = ICottasCursor<RDF.Bindings>;
 
+/** A join opened together with its count; see {@link CottasDocument.openCountedJoin}. */
+export interface ICottasCountedJoin {
+  cursor: ICottasJoinCursor;
+  count: Promise<ICottasCountResult>;
+}
+
 /**
  * One binding pushed into a bound join, as the values it gives the join's variables by name.
  *
@@ -108,6 +114,16 @@ export interface CottasDocument {
     patterns: ICottasJoinPattern[],
     options?: ICottasGraphOptions,
   ) => Promise<ICottasJoinCursor>;
+
+  /**
+   * Open a join and count it in one evaluation, where a backend can: the same as {@link countJoin}
+   * followed by {@link openJoin}, without evaluating the join twice when it is small enough to count.
+   */
+  openCountedJoin?: (
+    bindingsFactory: RDF.BindingsFactory,
+    patterns: ICottasJoinPattern[],
+    options?: ICottasGraphOptions,
+  ) => Promise<ICottasCountedJoin>;
 
   /**
    * Join a block of bindings with a basic graph pattern in one query.
