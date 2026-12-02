@@ -31,16 +31,16 @@ export class TermCache {
    * whole batch, as it does in the DuckDB backend.
    */
   public terms(values: string[]): RDF.Term[] {
-    const terms: RDF.Term[] = Array.from({ length: values.length });
+    // Filled by pushing: Array.from with a length fills every slot through the iteration protocol,
+    // which costs more than the lookups.
+    const terms: (RDF.Term | undefined)[] = [];
     const missing: number[] = [];
     // An indexed loop: this runs for every value of every solution returned.
     const count = values.length;
     for (let index = 0; index < count; index++) {
-      const value = values[index];
-      const term = this.get(value);
-      if (term) {
-        terms[index] = term;
-      } else {
+      const term = this.get(values[index]);
+      terms.push(term);
+      if (!term) {
         missing.push(index);
       }
     }
@@ -52,7 +52,7 @@ export class TermCache {
         this.set(values[index], term);
       }
     }
-    return terms;
+    return <RDF.Term[]> terms;
   }
 
   private get(value: string): RDF.Term | undefined {

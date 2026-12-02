@@ -110,6 +110,8 @@ export class SortedIndex {
    */
   private readonly groupsOrdered: boolean;
   private readonly everyRow: IRowRange[];
+  /** Per row group, the cache key of each column's chunk; see {@link chunkKey}. */
+  private readonly chunkKeys: Record<CottasColumn, string>[];
   /**
    * The runs of the leading column found per exact value, which do not depend on the cache: in a star
    * join, the same subject is looked up once for every pattern of the star.
@@ -126,6 +128,10 @@ export class SortedIndex {
       chunk.maxIsExact && (index === 0 || compareCodePoints(chunks[index - 1].max!, chunk.min) <= 0));
     this.everyRow = file.meta.rowGroups
       .map((group, index) => ({ group: index, start: 0, end: group.numRows, exact: true }));
+    this.chunkKeys = file.meta.rowGroups.map((_group, index) => {
+      const key = (column: CottasColumn): string => `${file.identity}\u0000${index}\u0000${column}`;
+      return { s: key('s'), p: key('p'), o: key('o'), g: key('g') };
+    });
   }
 
   /** The number of rows in a row group. */
@@ -143,9 +149,14 @@ export class SortedIndex {
     return this.everyRow;
   }
 
-  /** The key of a chunk in the shared cache, unique to this version of this file. */
+  /**
+   * The key of a chunk in the shared cache, unique to this version of this file.
+   *
+   * Keys are made once: a lookup finds several chunks, and building and hashing a new key string
+   * holding the file's path each time took as long as the binary searches themselves.
+   */
   public chunkKey(group: number, column: CottasColumn): string {
-    return `${this.file.identity}\u0000${group}\u0000${column}`;
+    return this.chunkKeys[group][column];
   }
 
   /** A chunk if it is loaded, without waiting. */
