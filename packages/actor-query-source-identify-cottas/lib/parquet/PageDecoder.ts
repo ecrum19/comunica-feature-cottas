@@ -73,16 +73,11 @@ export function decodeColumnChunk(
       }
       case PageType.DATA_PAGE:
       case PageType.DATA_PAGE_V2: {
-        const page = decodeDataPage(header, body, codec, optional, uncompressedSize, dictionarySize);
-        if (row + page.ids.length > rows) {
-          throw new Error(`column chunk holds more than its ${rows} rows`);
-        }
+        const page = decodeDataPage(header, body, codec, optional, uncompressedSize, dictionarySize, ids, row);
         if (page.values) {
-          const distinct = appendValues(page.ids, page.values, valueCount, ids, row);
+          const distinct = appendValues(page.ids, page.values, valueCount);
           parts.push(distinct);
           valueCount += distinct.starts.length;
-        } else {
-          ids.set(page.ids, row);
         }
         row += page.ids.length;
         break;
@@ -98,7 +93,10 @@ export function decodeColumnChunk(
   return new ColumnChunk(values.bytes, values.starts, values.ends, ids);
 }
 
-/** The rows of one data page: row ids within the page, and the page's own values if it has any. */
+/**
+ * The rows of one data page, as a view on the chunk's ids: the ids of the dictionary values they hold,
+ * or if the page has its own values, the indices of those values.
+ */
 interface IDataPage {
   ids: Int32Array;
   values?: IByteValues;
@@ -110,6 +108,10 @@ interface IDataPage {
  * In version 1 the whole page is compressed, and the definition levels are prefixed by their byte
  * length. In version 2 the levels come first, uncompressed, with their length in the page header.
  *
+ * The page's rows are decoded in place into the chunk's `ids` from `row` on: a column chunk of
+ * 122,880 rows takes half a megabyte per array, and an array per step plus copies made garbage
+ * collection a visible share of a cold query.
+ *
  * @see https://parquet.apache.org/docs/file-format/data-pages/
  */
 function decodeDataPage(
@@ -119,6 +121,8 @@ function decodeDataPage(
   optional: boolean,
   uncompressedSize: number,
   dictionarySize: number | undefined,
+  chunkIds: Int32Array,
+  row: number,
 ): IDataPage {
   let cursor: IByteCursor;
   let pageHeader: IThriftStruct;
@@ -157,7 +161,11 @@ function decodeDataPage(
   }
 
   const count = <number> pageHeader[1];
-  const ids = new Int32Array(count);
+  if (row + count > chunkIds.length) {
+    throw new Error(`column chunk holds more than its ${chunkIds.length} rows`);
+  }
+  // First the position of each row's value among the page's values, or -1 for null.
+  const ids = chunkIds.subarray(row, row + count);
   let present = count;
   if (levelCursor) {
     // A top-level optional column has one definition level: 1 for a value, 0 for null.
@@ -189,17 +197,20 @@ function decodeDataPage(
         throw new Error('dictionary-encoded page without a dictionary');
       }
       // Indices are packed with the bit width given in the page's first byte.
-      const indices = new Int32Array(present);
       const bitWidth = cursor.buffer[cursor.position++];
-      decodeHybrid(cursor, cursor.buffer.length, bitWidth, present, indices);
-      for (let index = 0; index < count; index++) {
-        const id = ids[index];
-        if (id >= 0) {
-          const value = indices[id];
-          if (value >= dictionarySize) {
-            throw new Error(`dictionary index ${value} out of range`);
+      if (present === count) {
+        decodeHybrid(cursor, cursor.buffer.length, bitWidth, count, ids);
+        for (let index = 0; index < count; index++) {
+          checkDictionaryIndex(ids[index], dictionarySize);
+        }
+      } else {
+        const indices = new Int32Array(present);
+        decodeHybrid(cursor, cursor.buffer.length, bitWidth, present, indices);
+        for (let index = 0; index < count; index++) {
+          const id = ids[index];
+          if (id >= 0) {
+            ids[index] = checkDictionaryIndex(indices[id], dictionarySize);
           }
-          ids[index] = value;
         }
       }
       return { ids };
@@ -210,18 +221,25 @@ function decodeDataPage(
   return { ids, values };
 }
 
+/** A dictionary index, if it names a value of the dictionary. */
+function checkDictionaryIndex(value: number, dictionarySize: number): number {
+  // Unsigned, so that an index of 32 bits that reads as negative is out of range too.
+  if ((value >>> 0) >= dictionarySize) {
+    throw new Error(`dictionary index ${value >>> 0} out of range`);
+  }
+  return value;
+}
+
 /**
- * Number the values of a non-dictionary page after the `first` values already in the chunk, write its
- * rows' ids from `row` on, and return its distinct values.
+ * Number the values of a non-dictionary page after the `first` values already in the chunk, turn its
+ * rows' positions in the page into those numbers in place, and return its distinct values.
  *
  * A value equal to the one before it reuses its id, so each run of equal values is kept once.
  */
 function appendValues(
-  pageIds: Int32Array,
+  ids: Int32Array,
   pageValues: IByteValues,
   first: number,
-  ids: Int32Array,
-  row: number,
 ): IByteValues {
   const { bytes, starts, ends } = pageValues;
   const distinctStarts = new Int32Array(starts.length);
@@ -230,11 +248,10 @@ function appendValues(
   let previousStart = 0;
   let previousEnd = -1;
   // An indexed loop: iterating a typed array with for...of is ten times slower on this hot path.
-  const count = pageIds.length;
+  const count = ids.length;
   for (let index = 0; index < count; index++) {
-    const id = pageIds[index];
+    const id = ids[index];
     if (id < 0) {
-      ids[row + index] = -1;
       continue;
     }
     const start = starts[id];
@@ -252,7 +269,7 @@ function appendValues(
       previousStart = start;
       previousEnd = end;
     }
-    ids[row + index] = first + distinct - 1;
+    ids[index] = first + distinct - 1;
   }
   return { bytes, starts: distinctStarts.subarray(0, distinct), ends: distinctEnds.subarray(0, distinct) };
 }

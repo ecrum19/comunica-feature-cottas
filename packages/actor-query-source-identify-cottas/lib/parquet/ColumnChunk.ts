@@ -1,4 +1,10 @@
 /**
+ * The lookups of {@link ColumnChunk.runOf} answered by binary search before the runs are indexed.
+ * Indexing makes a string of every run's value, which costs about as much as a thousand searches.
+ */
+export const SEARCHES_BEFORE_RUN_INDEX = 1024;
+
+/**
  * One decoded column chunk: its values as UTF-8 byte ranges, and per row, which value it holds.
  *
  * Values are turned into strings only when first asked for, and kept as such. A lookup reads a few
@@ -20,6 +26,7 @@ export class ColumnChunk {
   /** The run of rows each value occupies, once built; see {@link runOf}. */
   private runs: Map<string, number> | undefined;
   private runStarts: Int32Array | undefined;
+  private searches = 0;
 
   /**
    * @param bytes The buffer holding the values.
@@ -85,13 +92,18 @@ export class ColumnChunk {
   /**
    * The rows holding `value`, as a start and an end row, or undefined if no row does.
    *
-   * Only valid for a column whose equal values are contiguous, such as the leading column of a sorted
-   * row group. The runs are indexed on first use, by one pass over the rows that makes a string of
-   * each run's value; a lookup is then one hash lookup rather than two binary searches comparing
-   * strings, which matters for the thousands of lookups of a join.
+   * Only valid for a sorted column without nulls, such as the leading column of a sorted row group.
+   * The first lookups are binary searches on the values' bytes. A chunk that keeps being looked up,
+   * as in the thousands of lookups of a join, then gets its runs indexed by one pass over the rows
+   * that makes a string of each run's value, after which a lookup is one hash lookup. A query that
+   * looks a chunk up a few times never pays for the index.
    */
   public runOf(value: string): [ number, number ] | undefined {
     if (!this.runs) {
+      if (this.searches < SEARCHES_BEFORE_RUN_INDEX) {
+        this.searches++;
+        return this.searchRun(Buffer.from(value, 'utf8'));
+      }
       this.indexRuns();
     }
     const run = this.runs!.get(value);
@@ -106,6 +118,49 @@ export class ColumnChunk {
     const growth = this.growth;
     this.growth = 0;
     return growth;
+  }
+
+  /** Find the run of rows holding `key` by two binary searches. */
+  private searchRun(key: Buffer): [ number, number ] | undefined {
+    const { ids } = this;
+    let low = 0;
+    let high = ids.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.compareKey(ids[middle], key) < 0) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    if (low === ids.length || this.compareKey(ids[low], key) !== 0) {
+      return undefined;
+    }
+    const start = low;
+    high = ids.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.compareKey(ids[middle], key) <= 0) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return [ start, low ];
+  }
+
+  /** Compare a value with the UTF-8 bytes of a key, in byte order. */
+  private compareKey(id: number, key: Buffer): number {
+    const bytes = this.bytes;
+    const end = this.ends[id];
+    let index = this.starts[id];
+    let other = 0;
+    for (; index < end && other < key.length; index++, other++) {
+      if (bytes[index] !== key[other]) {
+        return bytes[index] - key[other];
+      }
+    }
+    return (end - index) - (key.length - other);
   }
 
   private indexRuns(): void {
