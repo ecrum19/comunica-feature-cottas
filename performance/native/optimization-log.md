@@ -2,14 +2,14 @@
 
 ## Status
 
-* **Phase:** 5 and 6. Phases 0–4 are committed, the native backend is the default on this branch, and
-  DuckDB is an optional peer dependency (Phase 6, step 2).
-* **Gate B on WatDiv-10 (federation suite): passes** since attempt 11, cold and warm, on every layout; see
-  the table below. WatDiv-100 is not checked yet.
-* **CI:** test jobs green on Linux; macOS jobs intermittently find no runner. Creating the pull request
-  through the API is refused (HTTP 403), so CI measures the head only; DuckDB is compared locally.
-* **Next:** BSBM-10k preparation and local base-against-head runs of the CI benchmarks; WatDiv-100 peak
-  RSS; then further profiling of the slowest queries.
+* **Converged.** Attempts 17–19 changed no CI total; the profiles of the slowest queries are
+  explained below their attempts. Phases 0–6 are done; DuckDB is an optional peer dependency.
+* **Gate B:** passes on the WatDiv-10 federation suite, cold and warm, on every layout, and on the
+  WatDiv-100 memory bound; fails the WatDiv-100 per-template bound for four templates with the
+  default 512 MB cache, and passes it with 1024 MB (see the CI benchmarks section).
+* **CI:** test jobs green on Linux; macOS jobs are cancelled without starting, which skips the
+  performance jobs. Creating the pull request and re-running jobs through the API are refused
+  (HTTP 403), so all DuckDB comparisons were run locally.
 
 ## Gate A (Phase 3)
 
@@ -26,6 +26,10 @@
 Four of five targets are met. The bound-subject page misses its target by 1.24×, inside the 2× the
 plan tolerates before stopping: each iteration asks for a different user, so its 60 terms are new
 and go through the N3 parser. That is the first optimization to try.
+
+With the final code, all five are met: open 8.0 ms, count 0.050 ms, bound-subject page 0.283 ms,
+`likes` page 0.254 ms, full scan 1,901 ms in one call and 1,158 ms paged. A bound join of 256 rows
+takes 1.5 ms (DuckDB here: 19.4 ms).
 
 ## Deviations from the plan
 
@@ -110,19 +114,28 @@ agree. No template is slower than `1.25 × DuckDB + 20 ms` warm.
 `subj2+nt` is dominated by Comunica loading the N-Triples part into its own store, about 2.5 s per query
 with either backend, which varies by ±10% between runs.
 
-## CI benchmarks, run locally (commit f4d892b)
+## CI benchmarks, run locally (final code, commit 4d39d88)
 
 The CI's jbr configurations, run here one after the other for `master` (DuckDB) and this branch
-(native), on the same prepared files. Totals are what the CI reports (psbr: the mean time of each
-query template, summed); medians and the slowest template are over the mean time of each query
-instance. Every query instance returns the same results on both (WatDiv: result hashes; BSBM: result
-counts).
+(native), on the same prepared files, with the default 512 MB cache. Totals are what the CI reports
+(psbr: the mean time of each query template, summed); medians and the slowest template are over the
+mean time of each query instance. Every query instance returns the same results on both (WatDiv:
+result hashes; BSBM: result counts).
 
-| Benchmark | DuckDB total | native total | DuckDB median | native median | DuckDB slowest | native slowest |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| WatDiv-10 | 2,565 ms | 293 ms | 77.2 ms | 4.0 ms | C3 708 ms | C3 214 ms |
-| BSBM-1k | 3,099 ms | 55 ms | 207 ms | 4.6 ms | Q8 973 ms | Q5 15.5 ms |
-| BSBM-10k | 4,895 ms | 346 ms | 280 ms | 10.1 ms | Q8 1,774 ms | Q5 114 ms |
+| Benchmark | DuckDB total | native total | DuckDB median | native median | DuckDB slowest | native slowest | native peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WatDiv-10 | 2,565 ms | 290 ms | 77.2 ms | 4.3 ms | C3 708 ms | C3 210 ms | 0.41 GB |
+| WatDiv-100 | 9,373 ms | 4,719 ms | 134 ms | 12.8 ms | C3 5,993 ms | C3 3,047 ms | 1.11 GB |
+| BSBM-1k | 3,099 ms | 56 ms | 207 ms | 5.2 ms | Q8 973 ms | Q5 14.4 ms | 0.40 GB |
+| BSBM-10k | 4,895 ms | 329 ms | 280 ms | 13.1 ms | Q8 1,774 ms | Q1 102 ms | 1.03 GB |
+
+**Gate B on WatDiv-100:** peak RSS 1.11 GB, below `cacheSize + 1 GB` = 1.5 GB. Four templates are
+slower than 1.5 × DuckDB: S2 743 against 137 ms, L2 396 against 87, L5 280 against 112, S4 169
+against 103. They start cold in every jbr round, because C3, run between them, passes over 658 MB
+of chunks and flushes the 512 MB cache (attempts 16 and 17 tried to avoid that and were rejected).
+With `cacheSize` 1024, measured but not made the default since that is the plan's open question
+10.4, the WatDiv-100 total is 1,672 ms, no template is slower than 1.25 × DuckDB + 20 ms, and the
+peak RSS is 1.79 GB, below 2 GB; BSBM-10k takes 135 ms.
 
 ## Attempts
 
@@ -146,3 +159,25 @@ CI numbers follow once a pull request run exists.
 | 13 | BSBM-10k thrashes the 512 MB cache (a replay of its 375 logged queries in one process: 16.2 s, against 6.1 s with 4 GB), possibly because strings are counted at two bytes per character where V8 stores ASCII in one | ASCII strings counted at one byte per character | Replay at 512 MB: 16.4 s, unchanged. Counting chunk loads instead: the log touches 644 MB of distinct decoded chunks, so it cannot fit in 512 MB; at 640 MB and more it takes 6.0–7.3 s with a peak RSS of 0.9 GB. No load is avoidable: one page per chunk means a lookup decodes the whole chunk | no; the default cache size is the plan's open question 10.4 |
 | 14 | Every join the engine opens is first counted, so joins within the 50,000 counting budget are evaluated twice (warm C3 on WatDiv-10: a budget of 1,000 instead takes 14% off) | `openCountedJoin`: the join is evaluated ahead, its solutions kept, until it ends (exact count) or exceeds the budget (estimate from its progress, as before); the cursor returns the kept solutions and continues the same evaluation. The DuckDB backend keeps `countJoin` and `openJoin` | Warm C3 on WatDiv-10, six interleaved rounds: median 152 → 141 ms | yes |
 | 15 | WatDiv-100 C3 takes 27.8 s in jbr against 6.0 s for DuckDB, because the star's first step comes from `posg` grouped by age, so every batch of lookups sweeps all `spog` row groups holding users; at 512 MB they do not fit, and the query decodes 43 GB of chunks for 658 MB of data (4 GB cache: 1.2–1.4 s) | The first step's solutions are sorted, up to 262,144 at a time, by the value the second step looks up first, so the lookups of the star sweep the index once | C3 on WatDiv-100 in one process, three runs at 512 MB: 40.8 / 19.0 / 18.7 s → 3.5 / 2.5 / 2.7 s, chunk loads 10,685 → 562. Warm C3 on WatDiv-10, six interleaved rounds: median 150 → 139 ms. jbr with attempt 14, totals: WatDiv-100 30,187 → 4,719 ms (DuckDB 9,368; C3 27.8 → 3.0 s), BSBM-10k 346 → 329, WatDiv-10 293 → 290, BSBM-1k 55 → 56 ms; peak RSS at most 1.11 GB | yes |
+| 16 | WatDiv-100 S2, L2, L5 and S4 stay 1.6–5.4× slower than DuckDB in jbr: they run cold every round, and their index lookups reach nearly every `spog` row group (S2 looks up 550 users and decodes 235 chunks; DuckDB hash-joins the `posg` runs of the same predicates, about 10 chunks) | A later step is read into a hash table by its constants when that is estimated cheaper: lookups cost 1.5 µs per solution of the first step plus decoding the uncached chunks of the row groups that many solutions would reach if spread evenly, a hash table 0.8 µs per row of its run plus its uncached chunks | Cold, alone: S2 1,508 → 336 ms, L2 1,236 → 161, L5 621 → 160, S4 324 → 255. But jbr totals: WatDiv-100 4,719 → 4,880 ms (median 12.8 → 63.7), WatDiv-10 290 → 304, BSBM-10k 329 → 523; peak RSS 1.90 GB, over the 1.5 GB limit. The even-spread estimate hashes runs of up to a million rows for queries whose lookups would have stayed in a few row groups | no |
+| 17 | Those four templates start cold because C3, run between them in every jbr round, passes over 658 MB and flushes the 512 MB cache. Rerun with a 1 GB cache (measurement only): WatDiv-100 total 1,672 ms, no template slower than 1.25 × DuckDB + 20 ms, peak RSS 1.79 GB; BSBM-10k 135 ms | Scan resistance, as databases give a large sequential scan a ring of buffers: chunks loaded by a join whose sorted first step has 16,384 solutions or more are evicted before any other, and become ordinary when a lookup outside such a join uses them | WatDiv-100 total 4,719 → 7,582 ms: C3 3.0 → 5.9 s, as its own pipeline now evicts the chunks it still needs, while S2 743 → 663, L2 396 → 365 ms barely move: the other templates do not fit in 512 MB together either | no; the default cache size is the plan's open question 10.4 |
+| 18 | Row ids take 4 bytes per row although most chunks have fewer than 65,536 distinct values; narrower arrays could let the WatDiv-100 working set fit in 512 MB | Estimated before implementing, by decoding every chunk: ids are 394 of 2,442 MB on WatDiv-100 and 128 of 1,672 MB on BSBM-10k; narrowing them saves 7% and 3%. Value bytes dominate (1,770 and 1,449 MB), mostly the unsorted subject columns of `posg` and `ospg`, which hold one value per row | Not implemented: too little memory saved for polymorphic id arrays on every lookup | no |
+| 19 | Building bindings through `slots.map` with a closure per solution costs measurable time on large results | Indexed loops in `toBindings` | Warm C3 on WatDiv-10, eight interleaved rounds: median 157 → 159 ms | no |
+
+## Remaining costs
+
+Profiles of the five slowest native queries of the CI benchmarks, with the final code:
+
+* **WatDiv-100 C3, 3.0 s** (DuckDB 6.0 s): decoding the 658 MB of chunks it passes over, which a
+  512 MB cache cannot keep between runs, and Comunica making 425,591 bindings. With a 1 GB cache it
+  takes 1.5 s.
+* **WatDiv-100 S2, L2 and L5, 743, 396 and 280 ms:** cold decoding of the `spog` chunks their
+  lookups reach (235 chunks for S2), because C3 evicts them every round. 58, 12 and 9 ms once
+  cached. Attempts 16 and 17 show that neither hashing by an even-spread estimate nor scan resistance
+  avoids it without losing more elsewhere.
+* **WatDiv-10 C3, 210 ms in jbr** (155 ms in one process): warm. Of a profile of 20 runs, the
+  native backend's own files take about 22% of the time (document and bindings 7.1%, join executor
+  6.0%, term cache 3.7%, index 2.9%, decoding 2%); Comunica's bindings factory, iterators, projection
+  and deskolemization take 25%, garbage collection 12%.
+* **BSBM-10k Q1 and Q5, about 100 ms:** the query mix touches 644 MB of decoded chunks, more than
+  the 512 MB cache, so chunks are decoded again (attempt 13); with 1 GB the whole mix takes 135 ms.

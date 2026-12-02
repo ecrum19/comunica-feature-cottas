@@ -81,7 +81,7 @@ use this backend. DuckDB applies bound constants, graph constraints, and repeate
 * `pageSize`: The number of bindings to request from a COTTAS file in a single call, defaults to `8192`. Every call is a separate scan of the file that seeks to its offset, and that seek is linear in the offset, so small pages make a full traversal quadratic. Pages grow from `maxBufferSize` up to this value.
 * `requestTime`: The time one query against a COTTAS file takes in milliseconds, however few rows it returns, defaults to `10`. It is reported as the `requestTime` of every pattern, so that join planning charges a bind join for each query it would send rather than treating a lookup as free.
 * `backend`: How COTTAS files are read, `native` or `duckdb`, defaults to `native`. See [Backends](#backends).
-* `cacheSize`: The memory in megabytes that the native backend may use to cache decoded data, shared by all COTTAS files and kept across queries, defaults to `512`.
+* `cacheSize`: The memory in megabytes that the native backend may use to cache decoded data, shared by all COTTAS files and kept across queries, defaults to `512`. Queries whose data does not fit decode it again whenever it was evicted: decoded, WatDiv at scale 100 (10.9 million triples) takes 2.4 GB over its three index files, and its benchmark queries run fully cached from `1024` on.
 * `joinPushDown`: Whether a basic graph pattern is pushed down to a COTTAS file whole and joined there, defaults to `true`. Otherwise the engine plans and executes every join itself, over single patterns, which measured about three times slower on WatDiv.
 
 ### Join push-down

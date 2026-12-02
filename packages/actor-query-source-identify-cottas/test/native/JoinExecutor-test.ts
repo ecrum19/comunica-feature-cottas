@@ -206,6 +206,18 @@ describe('JoinExecutor', () => {
     await document.close();
   });
 
+  it('looks a step up by one bound variable and checks another per row', async() => {
+    const document = await open(starPath);
+    // The second pattern binds ?b too, but only ?a leads its index.
+    const patterns = [ patternOf(v('a'), iri('urn:likes'), v('b')), patternOf(v('a'), v('p'), v('b')) ];
+    for (let run = 0; run < 2; run++) {
+      const solutions = await drain(await document.openJoin(BF, patterns));
+      expect(solutions).toHaveLength(3000);
+      expect(solutions.every(bindings => bindings.get(v('p'))!.value === 'urn:likes')).toBe(true);
+    }
+    await document.close();
+  });
+
   it('hashes the runs of an unsorted file, filtering them', async() => {
     const document = await open(shuffledPath);
     const patterns = [

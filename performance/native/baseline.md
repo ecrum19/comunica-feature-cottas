@@ -64,6 +64,7 @@ in the footer, but fills `min_value`/`max_value` and marks them exact.
 Decoding all three columns of one file takes 140–190 ms here; turning each distinct value into a
 JavaScript string adds about 60% to that.
 
-## Federation suite
+## Federation suite and CI benchmarks
 
-See [the federation results](#federation-results) below, filled in once the suite has run.
+The DuckDB baseline of the federation suite, and of the CI benchmarks run locally, is reported next
+to the native numbers in [the optimization log](optimization-log.md).
