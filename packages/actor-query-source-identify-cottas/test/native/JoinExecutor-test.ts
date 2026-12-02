@@ -1,0 +1,315 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BindingsFactory } from '@comunica/utils-bindings-factory';
+import { DuckDBInstance } from '@duckdb/node-api';
+import type * as RDF from '@rdfjs/types';
+import { DataFactory } from 'rdf-data-factory';
+import type { ICottasCursor, ICottasJoinPattern } from '../../lib/CottasDocument';
+import { openCottasDocument } from '../../lib/CottasDocument';
+import { ChunkCache } from '../../lib/native/ChunkCache';
+import { JoinExecutor } from '../../lib/native/JoinExecutor';
+import { planJoin } from '../../lib/native/JoinPlanner';
+import type { NativeCottasDocument } from '../../lib/native/NativeCottasDocument';
+import { PatternMatcher } from '../../lib/native/PatternMatcher';
+import type { IColumnChunkData } from '../../lib/parquet/PageDecoder';
+
+const DF = new DataFactory<RDF.BaseQuad>();
+const BF = new BindingsFactory(DF);
+const v = (name: string): RDF.Variable => DF.variable(name);
+const iri = (value: string): RDF.NamedNode => DF.namedNode(value);
+function patternOf(subject: RDF.Term, predicate: RDF.Term, object: RDF.Term, graph: RDF.Term = DF.defaultGraph()):
+ICottasJoinPattern {
+  return { subject, predicate, object, graph };
+}
+
+async function drain<T>(cursor: ICottasCursor<T>, page = 500): Promise<T[]> {
+  const all: T[] = [];
+  for (let batch = await cursor.read(page); batch.length > 0; batch = await cursor.read(page)) {
+    all.push(...batch);
+  }
+  await cursor.close();
+  return all;
+}
+
+describe('JoinExecutor', () => {
+  let directory: string;
+  /** Only an spo file: a join on an object can not be looked up, and is hashed. */
+  let starPath: string;
+  /** The same data with an object-first sibling. */
+  let indexedPath: string;
+  /** The same data in random order. */
+  let shuffledPath: string;
+  let languagesPath: string;
+  let quadsPath: string;
+  let nullsPath: string;
+
+  beforeAll(async() => {
+    directory = await mkdtemp(join(tmpdir(), 'comunica-cottas-join-test-'));
+    starPath = join(directory, 'star.cottas');
+    quadsPath = join(directory, 'quads.cottas');
+    nullsPath = join(directory, 'nulls.cottas');
+    const instance = await DuckDBInstance.create(':memory:');
+    const connection = await instance.connect();
+    // 3000 people who each know three others and like one of 10 things.
+    await connection.run(`COPY (SELECT * FROM (
+        SELECT '<urn:person' || i || '>' AS s, '<urn:knows>' AS p, '<urn:person' || ((i * 7 + k) % 3000) || '>' AS o
+        FROM range(3000) r(i), range(3) q(k)
+        UNION ALL SELECT '<urn:person' || i || '>', '<urn:likes>', '<urn:thing' || (i % 10) || '>' FROM range(3000) r(i)
+      ) ORDER BY s, p, o) TO '${starPath}' (FORMAT PARQUET)`);
+    shuffledPath = join(directory, 'shuffled.cottas');
+    await connection.run(`SELECT setseed(0.25)`);
+    await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}') ORDER BY random())
+      TO '${shuffledPath}' (FORMAT PARQUET)`);
+    languagesPath = join(directory, 'languages.cottas');
+    await connection.run(`COPY (SELECT * FROM (VALUES ('<urn:a>', '<urn:p>', '"hi"@EN'), ('<urn:b>', '<urn:p>', '"hi"@fr'),
+      ('<urn:c>', '<urn:p>', '"ho"@en')) t(s, p, o)) TO '${languagesPath}' (FORMAT PARQUET)`);
+    indexedPath = join(directory, 'indexed.cottas');
+    await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}')) TO '${indexedPath}' (FORMAT PARQUET)`);
+    await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}') ORDER BY o, s, p)
+      TO '${join(directory, 'indexed.ospg.cottas')}' (FORMAT PARQUET)`);
+    await connection.run(`COPY (SELECT * FROM (VALUES
+        ('<urn:a>', '<urn:p>', '<urn:a>', NULL),
+        ('<urn:a>', '<urn:p>', '<urn:b>', '<urn:g>'),
+        ('<urn:b>', '<urn:q>', '<urn:g>', NULL)
+      ) t(s, p, o, g) ORDER BY s, p, o) TO '${quadsPath}' (FORMAT PARQUET)`);
+    await connection.run(`COPY (SELECT * FROM (VALUES ('<urn:a>', '<urn:p>', '<urn:b>'), (NULL, '<urn:p>', '<urn:a>'))
+      t(s, p, o)) TO '${nullsPath}' (FORMAT PARQUET)`);
+    connection.closeSync();
+    instance.closeSync();
+  });
+
+  afterAll(async() => {
+    await rm(directory, { recursive: true });
+  });
+
+  async function open(path: string, cache = new ChunkCache<IColumnChunkData>(64 * 1024 * 1024)):
+  Promise<NativeCottasDocument> {
+    return <NativeCottasDocument> await openCottasDocument(path, DF, { backend: 'native', cache });
+  }
+
+  async function executor(document: NativeCottasDocument, patterns: ICottasJoinPattern[]): Promise<JoinExecutor> {
+    const matcher: PatternMatcher = (<any> document).matcher;
+    const slotOf = new Map<string, number>();
+    for (const pattern of patterns) {
+      for (const term of [ pattern.subject, pattern.predicate, pattern.object, pattern.graph ]) {
+        if (term.termType === 'Variable' && !slotOf.has(term.value)) {
+          slotOf.set(term.value, slotOf.size);
+        }
+      }
+    }
+    return new JoinExecutor(matcher, (await planJoin(matcher, patterns, {}, slotOf))!, slotOf.size);
+  }
+
+  const friendsOfFriends = [
+    patternOf(v('a'), iri('urn:knows'), v('b')),
+    patternOf(v('b'), iri('urn:knows'), v('c')),
+  ];
+
+  it('counts exactly within its budget, and estimates beyond it', async() => {
+    const document = await open(starPath);
+    await expect((await executor(document, friendsOfFriends)).count(100_000))
+      .resolves.toEqual({ count: 27_000, exact: true });
+    const estimate = await (await executor(document, friendsOfFriends)).count(2000);
+    expect(estimate.exact).toBe(false);
+    expect(estimate.count).toBeGreaterThan(20_000);
+    expect(estimate.count).toBeLessThan(35_000);
+    // A budget smaller than one batch estimates from the rows seen so far.
+    const early = await (await executor(document, friendsOfFriends)).count(10);
+    expect(early.exact).toBe(false);
+    expect(early.count).toBeGreaterThan(0);
+    await expect(document.countJoin(friendsOfFriends)).resolves.toEqual({ totalCount: 27_000, hasExactCount: true });
+    await document.close();
+  });
+
+  it('hashes a step whose bound variables lead no index, once', async() => {
+    const document = await open(starPath);
+    // Who knows someone that likes thing 3: the second pattern binds only an object, and only spo exists.
+    const patterns = [
+      patternOf(v('a'), iri('urn:likes'), iri('urn:thing3')),
+      patternOf(v('b'), iri('urn:knows'), v('a')),
+    ];
+    const lookups = jest.spyOn(PatternMatcher.prototype, 'tryRanges');
+    const solutions = await drain(await document.openJoin(BF, patterns));
+    expect(solutions).toHaveLength(900);
+    // Planning counts both patterns once, then the first is looked up once and the second hashed once.
+    expect(lookups.mock.calls.length).toBeLessThanOrEqual(8);
+    await expect(document.countJoin(patterns)).resolves.toEqual({ totalCount: 900, hasExactCount: true });
+    lookups.mockRestore();
+    await document.close();
+  });
+
+  it('hashes the runs of an unsorted file, filtering them', async() => {
+    const document = await open(shuffledPath);
+    const patterns = [
+      patternOf(v('a'), iri('urn:likes'), iri('urn:thing3')),
+      patternOf(v('b'), iri('urn:knows'), v('a')),
+    ];
+    await expect(drain(await document.openJoin(BF, patterns))).resolves.toHaveLength(900);
+    // A cross product: the second pattern is evaluated once, by a scan its constant can not narrow.
+    const product = [
+      patternOf(iri('urn:person1'), iri('urn:likes'), v('t')),
+      patternOf(iri('urn:person2'), iri('urn:knows'), v('f')),
+    ];
+    await expect(drain(await document.openJoin(BF, product))).resolves.toHaveLength(3);
+    await document.close();
+  });
+
+  it('matches a bound graph only against named graphs', async() => {
+    const document = await open(quadsPath);
+    const patterns = [
+      patternOf(v('s'), iri('urn:q'), v('g')),
+      patternOf(v('x'), iri('urn:p'), v('y'), v('g')),
+    ];
+    const solutions = await drain(await document.openJoin(BF, patterns, { unionDefaultGraph: true }));
+    expect(solutions.map(bindings => bindings.get(v('y'))!.value)).toEqual([ 'urn:b' ]);
+    // Looked up by subject, the bound graph is checked on each row: a default graph row fails it.
+    const looked = [
+      patternOf(v('s'), iri('urn:p'), iri('urn:b'), v('g')),
+      patternOf(v('s'), v('p'), v('y'), v('g')),
+    ];
+    const rows = await drain(await document.openJoin(BF, looked, { unionDefaultGraph: true }));
+    expect(rows.map(bindings => bindings.get(v('y'))!.value)).toEqual([ 'urn:b' ]);
+    await document.close();
+  });
+
+  it('filters by language-tagged literals whatever the case of their tag', async() => {
+    const document = await open(languagesPath);
+    const solutions = await drain(await document.openFilterJoin(BF, [ patternOf(v('s'), iri('urn:p'), v('o')) ], [
+      new Map<string, RDF.Term>([[ 's', iri('urn:a') ], [ 'o', DF.literal('hi', 'en') ]]),
+      new Map<string, RDF.Term>([[ 's', iri('urn:b') ], [ 'o', DF.literal('hi', 'en') ]]),
+    ]));
+    expect(solutions.map(bindings => bindings.get(v('s'))!.value)).toEqual([ 'urn:a' ]);
+    await document.close();
+  });
+
+  it('hashes on several variables at once', async() => {
+    const document = await open(starPath);
+    const reference = await openCottasDocument(starPath, DF, { backend: 'duckdb' });
+    // Everyone sharing a predicate and object with person 1: the second step binds p and o, not s.
+    const patterns = [
+      patternOf(iri('urn:person1'), v('p'), v('o')),
+      patternOf(v('x'), v('p'), v('o')),
+    ];
+    const expected = await drain(await reference.openJoin(BF, patterns));
+    expect(expected.length).toBeGreaterThan(300);
+    await expect(drain(await document.openJoin(BF, patterns))).resolves.toHaveLength(expected.length);
+    await reference.close();
+    await document.close();
+  });
+
+  it('streams large hashed joins in batches', async() => {
+    const document = await open(starPath);
+    // Every pair of people liking the same thing, by way of a hash table on the thing.
+    const patterns = [
+      patternOf(v('a'), iri('urn:likes'), iri('urn:thing1')),
+      patternOf(v('b'), iri('urn:likes'), v('t')),
+      patternOf(v('a'), iri('urn:likes'), v('t')),
+    ];
+    await expect(drain(await document.openJoin(BF, patterns), 4000)).resolves.toHaveLength(300 * 300);
+    await document.close();
+  });
+
+  it('stops in the middle of a batch when closed', async() => {
+    const document = await open(starPath);
+    const cursor = await document.openJoin(BF, friendsOfFriends);
+    await expect(cursor.read(1500)).resolves.toHaveLength(1500);
+    await cursor.close();
+    await expect(cursor.read(10)).resolves.toEqual([]);
+    const all = await executor(document, friendsOfFriends);
+    const batches = all.solutions();
+    await batches.next();
+    all.close();
+    await expect(batches.next()).resolves.toEqual({ done: true, value: undefined });
+    await document.close();
+  });
+
+  it('lets two long joins take turns', async() => {
+    const document = await open(starPath);
+    const order: string[] = [];
+    const run = async(name: string): Promise<void> => {
+      const cursor = await document.openJoin(BF, [ ...friendsOfFriends, patternOf(v('c'), iri('urn:knows'), v('d')) ]);
+      for (let batch = await cursor.read(10_000); batch.length > 0; batch = await cursor.read(10_000)) {
+        order.push(name);
+      }
+    };
+    await Promise.all([ run('first'), run('second') ]);
+    // Neither join ran to completion before the other started.
+    expect(order.indexOf('second')).toBeLessThan(order.lastIndexOf('first'));
+    await document.close();
+  });
+
+  it('loads data a later step looks up in another index', async() => {
+    const document = await open(indexedPath);
+    // The second step looks up a bound object, in an index file no earlier step has read.
+    const patterns = [
+      patternOf(iri('urn:person1'), iri('urn:knows'), v('b')),
+      patternOf(v('c'), iri('urn:knows'), v('b')),
+    ];
+    await expect(drain(await document.openJoin(BF, patterns))).resolves.toHaveLength(9);
+    await document.close();
+  });
+
+  it('never joins on the default graph', async() => {
+    const document = await open(quadsPath);
+    // ?g is the default graph for the first row; it joins with nothing, not even another default graph.
+    const patterns = [
+      patternOf(v('s'), iri('urn:p'), v('o'), v('g')),
+      patternOf(v('x'), iri('urn:q'), v('g')),
+    ];
+    const solutions = await drain(await document.openJoin(BF, patterns, { unionDefaultGraph: true }));
+    expect(solutions.map(bindings => bindings.get(v('s'))!.value)).toEqual([ 'urn:a' ]);
+    const repeated = [ patternOf(v('s'), iri('urn:p'), v('o'), v('s')) ];
+    await expect(drain(await document.openJoin(BF, repeated, { unionDefaultGraph: true }))).resolves.toEqual([]);
+    await document.close();
+  });
+
+  it('filters solutions whose graph is the default graph only by rows that leave it unbound', async() => {
+    const document = await open(quadsPath);
+    const spog = [ patternOf(v('s'), v('p'), v('o'), v('g')) ];
+    const solutions = await drain(await document.openFilterJoin(BF, spog, [
+      new Map([[ 'g', DF.namedNode('urn:g') ]]),
+      new Map<string, RDF.Term>([[ 'o', DF.literal('hi', 'en') ], [ 's', DF.namedNode('urn:a') ]]),
+    ], { unionDefaultGraph: true }));
+    expect(solutions.map(bindings => bindings.get(v('o'))!.value)).toEqual([ 'urn:b' ]);
+    await document.close();
+  });
+
+  it('reports a null in a column that must hold a term', async() => {
+    const document = await open(nullsPath);
+    await expect(drain(await document.openJoin(BF, [ patternOf(v('s'), v('p'), v('o')) ])))
+      .rejects.toThrow('non-string or null \'s\'');
+    const hashed = [
+      patternOf(iri('urn:a'), v('p'), v('o')),
+      patternOf(v('s'), v('p'), v('x')),
+    ];
+    await expect(drain(await document.openJoin(BF, hashed))).rejects.toThrow('non-string or null \'s\'');
+    await document.close();
+  });
+
+  it('stops reading a bound join once closed', async() => {
+    const document = await open(starPath);
+    const cursor = await document.openBoundJoin(BF, friendsOfFriends, [ new Map([[ 'a', iri('urn:person1') ]]) ]);
+    await cursor.close();
+    await expect(cursor.read(10)).resolves.toEqual([]);
+    await document.close();
+  });
+
+  it('forgets how to match terms once it has seen too many', async() => {
+    const document = await open(quadsPath);
+    const matcher: PatternMatcher = (<any> document).matcher;
+    const match = matcher.match(iri('urn:first'));
+    for (let index = 0; index < 65_536; index++) {
+      matcher.match(iri(`urn:term${index}`));
+    }
+    expect(matcher.match(iri('urn:first'))).not.toBe(match);
+    expect(matcher.match(iri('urn:first'))).toEqual(match);
+    // A base direction tells two literals apart, and terms from older factories may not have one.
+    expect(matcher.match(DF.literal('hi', { language: 'en', direction: 'ltr' })))
+      .not.toEqual(matcher.match(DF.literal('hi', 'en')));
+    const { direction, ...withoutDirection } = DF.literal('hi', 'en');
+    expect(direction).toBe('');
+    expect(matcher.match(<RDF.Literal> withoutDirection)).toEqual(matcher.match(DF.literal('hi', 'en')));
+    await document.close();
+  });
+});

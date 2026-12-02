@@ -1,8 +1,22 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import type { CottasBackend } from '@comunica/actor-query-source-identify-cottas';
+import { ActorQuerySourceIdentifyCottas } from '@comunica/actor-query-source-identify-cottas';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { QueryEngine } from '../lib/QueryEngine';
+
+const BACKENDS: CottasBackend[] = [ 'duckdb', 'native' ];
+
+/** Make the engine's COTTAS actor open documents with `backend`, whatever its configuration says. */
+function useBackend(backend: CottasBackend): void {
+  const openDocument = (<any> ActorQuerySourceIdentifyCottas.prototype).openDocument;
+  jest.spyOn(<any> ActorQuerySourceIdentifyCottas.prototype, 'openDocument')
+    .mockImplementation(function(this: any, ...args: unknown[]) {
+      this.backend = backend;
+      return openDocument.apply(this, args);
+    });
+}
 
 const FIXTURE = resolve(
   __dirname,
@@ -10,7 +24,8 @@ const FIXTURE = resolve(
 );
 const SOURCE = { sources: [{ type: 'cottas', value: FIXTURE }]};
 
-describe('QueryEngine', () => {
+// The engine is tested with each backend, which must give the same answers.
+describe.each(BACKENDS)('QueryEngine with the %s backend', (backend) => {
   let engine: QueryEngine;
   let temporaryDirectory: string;
   let quadFixture: string;
@@ -46,7 +61,12 @@ describe('QueryEngine', () => {
   });
 
   beforeEach(() => {
+    useBackend(backend);
     engine = new QueryEngine();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   afterAll(async() => {

@@ -13,8 +13,9 @@ import type { IActorTest, TestResult } from '@comunica/core';
 import { ActionContext, failTest, passTestVoid } from '@comunica/core';
 import type { ComunicaDataFactory } from '@comunica/types';
 import { BindingsFactory } from '@comunica/utils-bindings-factory';
-import type { CottasDocument } from './CottasDocument';
+import type { CottasBackend, CottasDocument } from './CottasDocument';
 import { openCottasDocument } from './CottasDocument';
+import { sharedChunkCache } from './native/NativeCottasDocument';
 import { QuerySourceCottas } from './QuerySourceCottas';
 
 /**
@@ -28,6 +29,8 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
   public readonly maxBufferSize: number;
   public readonly pageSize: number;
   public readonly requestTime: number;
+  public readonly backend: CottasBackend;
+  public readonly cacheSize: number;
 
   public constructor(args: IActorQuerySourceIdentifyCottasArgs) {
     super(args);
@@ -36,6 +39,8 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
     this.maxBufferSize = args.maxBufferSize;
     this.pageSize = args.pageSize;
     this.requestTime = args.requestTime;
+    this.backend = args.backend;
+    this.cacheSize = args.cacheSize;
     this.httpInvalidator.addInvalidateListener(
       ({ url }: IActionHttpInvalidate) => {
         // eslint-disable-next-line ts/no-floating-promises
@@ -78,7 +83,10 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
   }
 
   protected async openDocument(path: string, dataFactory: ComunicaDataFactory): Promise<CottasDocument> {
-    return openCottasDocument(path, dataFactory);
+    return openCottasDocument(path, dataFactory, {
+      backend: this.backend,
+      cache: this.backend === 'native' ? sharedChunkCache(this.cacheSize) : undefined,
+    });
   }
 
   public async clearCache(referenceValue?: string): Promise<void> {
@@ -128,4 +136,17 @@ export interface IActorQuerySourceIdentifyCottasArgs extends IActorQuerySourceId
    * @default {10}
    */
   requestTime: number;
+  /**
+   * How COTTAS files are read: `native` decodes their Parquet pages directly, `duckdb` translates
+   * every operation into SQL for DuckDB, which must then be installed.
+   * @default {duckdb}
+   */
+  backend: CottasBackend;
+  /**
+   * The memory, in megabytes, that the native backend may use to cache decoded data. The cache is
+   * shared by all COTTAS files and kept across queries.
+   * @range {integer}
+   * @default {512}
+   */
+  cacheSize: number;
 }

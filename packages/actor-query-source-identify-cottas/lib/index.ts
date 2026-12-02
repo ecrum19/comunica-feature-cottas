@@ -5,4 +5,6 @@ export * from './CottasDocument';
 export * from './CottasIterator';
 export * from './CottasJoinIterator';
 export * from './CottasTerms';
+export * from './native/ChunkCache';
+export * from './native/NativeCottasDocument';
 export * from './QuerySourceCottas';

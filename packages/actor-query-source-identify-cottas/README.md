@@ -8,7 +8,40 @@ A Node-only Comunica query-source actor for a local COTTAS file:
 
 The file must be Parquet with `VARCHAR` columns `s`, `p`, `o`, and optional `g`. Values are N-Triples terms; a `NULL` graph is the default graph. The actor rejects unknown columns, incompatible types, URLs, directories, and globs before query evaluation.
 
-DuckDB applies bound constants, graph constraints, and repeated-variable equality before returning a page. `file_row_number` makes offset paging deterministic, pages grow from `maxBufferSize` up to `pageSize`, and a separate filtered `COUNT(*)` provides exact metadata. All open sources share one in-memory DuckDB instance, so a query over several files does not run one thread pool per file. Each source owns a connection, operations on that connection are serialized, and disposal/invalidation closes it idempotently; the instance closes with the last source.
+The actor requires Node.js 22.15 or later, which decompresses ZSTD natively in `node:zlib`.
+
+## Backends
+
+Two backends answer the same operations with the same results; the `backend` parameter chooses one.
+
+### `native`
+
+A Parquet reader written in TypeScript for the subset COTTAS files use: byte array columns, every
+codec except LZO and LZ4, and the `PLAIN`, dictionary, RLE and delta encodings. Any other feature fails
+when the file is opened, with `unsupported Parquet feature <name>`. Opening a file reads only its footer.
+
+* **Sorted indexes.** A COTTAS file is sorted by its index order, so a pattern whose bound components
+  lead that order matches one contiguous run of rows, found by binary search. Counts are the length of
+  the run and pages are slices of it. The order comes from the file's `index` key/value metadata, or
+  else from its name. Each row group is checked to be sorted the first time a search relies on it, and
+  one that is not is scanned instead, so a mislabelled file is slower, never wrong. Values compare in
+  Unicode code point order, which is the UTF-8 byte order the files are sorted in.
+* **Decoded data cache.** Decoded column chunks are kept across queries in one least-recently-used
+  cache shared by all files, bounded by `cacheSize`. Every term is parsed once per document.
+* **Joins.** A basic graph pattern is ordered greedily, starting with the pattern that matches the
+  fewest rows and continuing with the pattern whose best index has the longest bound prefix, and
+  evaluated as a pipelined index nested-loop join: every binding becomes a binary search. A pattern
+  that no index can look up by its bound variables is scanned once into a hash table. A join counts
+  exactly up to 50,000 intermediate results and estimates beyond that, extrapolating from the share of
+  its first pattern it processed. Long joins give the event loop a turn every 10 ms.
+
+Joins compare the strings stored in the file, exactly as the DuckDB backend compares columns in SQL, so
+both backends return the same solutions.
+
+### `duckdb`
+
+Every operation is translated into SQL over `read_parquet` for an in-process DuckDB, which must be
+installed. DuckDB applies bound constants, graph constraints, and repeated-variable equality before returning a page. `file_row_number` makes offset paging deterministic, pages grow from `maxBufferSize` up to `pageSize`, and a separate filtered `COUNT(*)` provides exact metadata. All open sources share one in-memory DuckDB instance, so a query over several files does not run one thread pool per file. Each source owns a connection, operations on that connection are serialized, and disposal/invalidation closes it idempotently; the instance closes with the last source.
 
 ## Configuration
 
@@ -36,6 +69,8 @@ DuckDB applies bound constants, graph constraints, and repeated-variable equalit
 * `maxBufferSize`: The number of bindings this actor's iterators buffer ahead of their consumer, defaults to `128`.
 * `pageSize`: The number of bindings to request from a COTTAS file in a single call, defaults to `8192`. Every call is a separate scan of the file that seeks to its offset, and that seek is linear in the offset, so small pages make a full traversal quadratic. Pages grow from `maxBufferSize` up to this value.
 * `requestTime`: The time one query against a COTTAS file takes in milliseconds, however few rows it returns, defaults to `10`. It is reported as the `requestTime` of every pattern, so that join planning charges a bind join for each query it would send rather than treating a lookup as free.
+* `backend`: How COTTAS files are read, `native` or `duckdb`, defaults to `duckdb`. See [Backends](#backends).
+* `cacheSize`: The memory in megabytes that the native backend may use to cache decoded data, shared by all COTTAS files and kept across queries, defaults to `512`.
 
 ### Join push-down
 

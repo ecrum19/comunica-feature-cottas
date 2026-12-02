@@ -1,9 +1,11 @@
+import { resolve } from 'node:path';
 import type { ActorHttpInvalidateListenable } from '@comunica/bus-http-invalidate';
 import { ActorQuerySourceIdentify } from '@comunica/bus-query-source-identify';
 import { KeysInitQuery } from '@comunica/context-entries';
 import { ActionContext, Bus } from '@comunica/core';
 import { DataFactory } from 'rdf-data-factory';
 import { ActorQuerySourceIdentifyCottas } from '../lib/ActorQuerySourceIdentifyCottas';
+import { NativeCottasDocument, sharedChunkCache } from '../lib/native/NativeCottasDocument';
 import { QuerySourceCottas } from '../lib/QuerySourceCottas';
 import 'jest-rdf';
 import { MockedCottasDocument } from './MockedCottasDocument';
@@ -16,6 +18,7 @@ const mediatorMergeBindingsContext: any = {
 };
 
 const DF = new DataFactory();
+const FIXTURE = resolve(__dirname, 'fixtures/example.cottas');
 
 describe('ActorQuerySourceIdentifyCottas', () => {
   let bus: any;
@@ -142,6 +145,56 @@ describe('ActorQuerySourceIdentifyCottas', () => {
         expect(ret.querySource.source).toBeInstanceOf(QuerySourceCottas);
         expect(ret.querySource.context).not.toBe(contextIn);
         expect(ret.querySource.context).toBe(contextSource);
+      });
+
+      it('should open documents with the configured backend, sharing one cache of the configured size', async() => {
+        openDocumentSpy.mockRestore();
+        const native = new ActorQuerySourceIdentifyCottas({
+          name: 'actor',
+          bus,
+          httpInvalidator,
+          mediatorMergeBindingsContext,
+          maxBufferSize: 128,
+          pageSize: 8192,
+          requestTime: 10,
+          backend: 'native',
+          cacheSize: 64,
+        });
+        const ret = await native.run({
+          querySourceUnidentified: { type: 'cottas', value: FIXTURE },
+          context: new ActionContext({ [KeysInitQuery.dataFactory.name]: DF }),
+        });
+        const document = (<any> ret.querySource.source).cottasDocument;
+        expect(document).toBeInstanceOf(NativeCottasDocument);
+        expect(native.backend).toBe('native');
+        expect(native.cacheSize).toBe(64);
+        const cache = sharedChunkCache(64);
+        cache.set('probe', <any> {}, 60 * 1024 * 1024);
+        expect(cache.estimatedSize).toBeLessThanOrEqual(64 * 1024 * 1024);
+        cache.clear();
+        await document.close();
+      });
+
+      it('should open documents with DuckDB when configured to', async() => {
+        openDocumentSpy.mockRestore();
+        const duckdb = new ActorQuerySourceIdentifyCottas({
+          name: 'actor',
+          bus,
+          httpInvalidator,
+          mediatorMergeBindingsContext,
+          maxBufferSize: 128,
+          pageSize: 8192,
+          requestTime: 10,
+          backend: 'duckdb',
+          cacheSize: 64,
+        });
+        const ret = await duckdb.run({
+          querySourceUnidentified: { type: 'cottas', value: FIXTURE },
+          context: new ActionContext({ [KeysInitQuery.dataFactory.name]: DF }),
+        });
+        const document = (<any> ret.querySource.source).cottasDocument;
+        expect(document).not.toBeInstanceOf(NativeCottasDocument);
+        await document.close();
       });
 
       it('should expose an actionable error for a missing source', async() => {

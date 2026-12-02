@@ -10,7 +10,9 @@
     "ICottasBoundJoinIteratorOptions",
     "QuerySourceCottas",
     "CardinalityCache",
-    "CottasTermCodec"
+    "CottasTermCodec",
+    "ChunkCache",
+    "NativeCottasDocument"
   ],
   "modulePrefix": {}
 }

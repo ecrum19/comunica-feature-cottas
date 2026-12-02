@@ -13,8 +13,8 @@ export type CottasTermMatch =
 /**
  * Translates between RDF/JS terms and the N-Triples strings a COTTAS file stores.
  *
- * Kept apart from the DuckDB layer because the tricky part here is RDF, not SQL: one term has
- * several legal spellings, and a constant only matches if the comparison covers all of them.
+ * Kept apart from both backends because the tricky part here is RDF, not SQL or Parquet: one term
+ * has several legal spellings, and a constant only matches if the comparison covers all of them.
  */
 export class CottasTermCodec {
   private readonly dataFactory: ComunicaDataFactory;
@@ -88,19 +88,6 @@ export class CottasTermCodec {
       };
     }
     return { kind: 'exact', encodings };
-  }
-
-  /** Build a condition matching any encoding of `term`, pushed down into DuckDB. */
-  public condition(column: string, term: RDF.Term, addValue: (value: string) => string): string {
-    const match = this.match(term);
-    if (match.kind === 'language') {
-      const clauses = match.spellings.map(({ lexical, folded }) =>
-        `(starts_with(${column}, ${addValue(lexical)}) AND lower(${column}) = ${addValue(folded)})`);
-      return `(${clauses.join(' OR ')})`;
-    }
-    return match.encodings.length === 1 ?
-        `${column} = ${addValue(match.encodings[0])}` :
-        `${column} IN (${match.encodings.map(addValue).join(', ')})`;
   }
 
   /** Parse complete N-Quads lines, expecting exactly `expected` statements. */

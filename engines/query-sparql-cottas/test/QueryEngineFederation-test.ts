@@ -1,9 +1,23 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { CottasBackend } from '@comunica/actor-query-source-identify-cottas';
+import { ActorQuerySourceIdentifyCottas } from '@comunica/actor-query-source-identify-cottas';
 import type { Bindings } from '@comunica/types';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { QueryEngine } from '../lib/QueryEngine';
+
+const BACKENDS: CottasBackend[] = [ 'duckdb', 'native' ];
+
+/** Make the engine's COTTAS actor open documents with `backend`, whatever its configuration says. */
+function useBackend(backend: CottasBackend): void {
+  const openDocument = (<any> ActorQuerySourceIdentifyCottas.prototype).openDocument;
+  jest.spyOn(<any> ActorQuerySourceIdentifyCottas.prototype, 'openDocument')
+    .mockImplementation(function(this: any, ...args: unknown[]) {
+      this.backend = backend;
+      return openDocument.apply(this, args);
+    });
+}
 
 const EX = 'http://example.org/';
 const KNOWS = `<${EX}knows>`;
@@ -67,7 +81,8 @@ const QUERIES: Record<string, string> = {
   optional: `SELECT * WHERE { ?a <${EX}knows> ?b . OPTIONAL { ?b <${EX}age> ?g } }`,
 };
 
-describe('QueryEngine over several sources', () => {
+// The engine is tested with each backend, which must give the same answers.
+describe.each(BACKENDS)('QueryEngine over several sources with the %s backend', (backend) => {
   let engine: QueryEngine;
   let directory: string;
   let full: string;
@@ -92,7 +107,12 @@ describe('QueryEngine over several sources', () => {
   });
 
   beforeEach(() => {
+    useBackend(backend);
     engine = new QueryEngine();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   afterAll(async() => {
