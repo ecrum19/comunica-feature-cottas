@@ -13,6 +13,8 @@ The actor requires Node.js 22.15 or later, which decompresses ZSTD natively in `
 ## Backends
 
 Two backends answer the same operations with the same results; the `backend` parameter chooses one.
+The native backend is the default. The sections from [Join push-down](#join-push-down) on describe how
+each feature maps onto DuckDB; the native backend provides the same features as described above.
 
 ### `native`
 
@@ -69,7 +71,7 @@ installed. DuckDB applies bound constants, graph constraints, and repeated-varia
 * `maxBufferSize`: The number of bindings this actor's iterators buffer ahead of their consumer, defaults to `128`.
 * `pageSize`: The number of bindings to request from a COTTAS file in a single call, defaults to `8192`. Every call is a separate scan of the file that seeks to its offset, and that seek is linear in the offset, so small pages make a full traversal quadratic. Pages grow from `maxBufferSize` up to this value.
 * `requestTime`: The time one query against a COTTAS file takes in milliseconds, however few rows it returns, defaults to `10`. It is reported as the `requestTime` of every pattern, so that join planning charges a bind join for each query it would send rather than treating a lookup as free.
-* `backend`: How COTTAS files are read, `native` or `duckdb`, defaults to `duckdb`. See [Backends](#backends).
+* `backend`: How COTTAS files are read, `native` or `duckdb`, defaults to `native`. See [Backends](#backends).
 * `cacheSize`: The memory in megabytes that the native backend may use to cache decoded data, shared by all COTTAS files and kept across queries, defaults to `512`.
 
 ### Join push-down

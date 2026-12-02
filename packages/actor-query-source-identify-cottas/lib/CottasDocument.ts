@@ -134,7 +134,7 @@ export interface ICottasDocumentOptions {
 }
 
 /** The backend used when none is given. */
-export const DEFAULT_COTTAS_BACKEND: CottasBackend = 'duckdb';
+export const DEFAULT_COTTAS_BACKEND: CottasBackend = 'native';
 
 /** Open and validate one local COTTAS document. */
 export async function openCottasDocument(

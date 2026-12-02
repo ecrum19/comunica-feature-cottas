@@ -16,6 +16,7 @@ import type {
 } from '../lib/CottasDocument';
 import { openCottasDocument } from '../lib/CottasDocument';
 import { ChunkCache } from '../lib/native/ChunkCache';
+import { NativeCottasDocument } from '../lib/native/NativeCottasDocument';
 import { MissingChunk, SortedIndex } from '../lib/native/SortedIndex';
 import type { IColumnChunkData } from '../lib/parquet/PageDecoder';
 import { ParquetFile } from '../lib/parquet/ParquetFile';
@@ -852,9 +853,9 @@ describe('CottasDocument', () => {
     });
   });
 
-  it('opens documents with DuckDB unless told otherwise', async() => {
+  it('opens documents with the native backend unless told otherwise', async() => {
     const document = await openCottasDocument(FIXTURE, DF);
-    expect((<any> document).connection).toBeDefined();
+    expect(document).toBeInstanceOf(NativeCottasDocument);
     await document.close();
   });
 

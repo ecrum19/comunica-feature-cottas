@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 * Micro-benchmarks of single document operations in `performance/native`
 
 ### Changed
+* COTTAS files are read with the native backend by default; `backend` set to `duckdb` brings back DuckDB
 * The source actor and the engine require Node.js 22.15 or later, for ZSTD in `node:zlib`
 * DuckDB is loaded only when the `duckdb` backend opens a file
 * Comunica dependencies are aligned with version `5.5.0`, and the engine configuration follows the 5.5 defaults (`config-default-v5-4-1.json`): merge and index nested-loop joins, the composite-file and service-executor source actors, union ordering, and sampled warm-up queries

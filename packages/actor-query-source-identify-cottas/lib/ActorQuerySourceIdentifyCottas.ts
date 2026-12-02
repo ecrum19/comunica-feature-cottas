@@ -139,7 +139,7 @@ export interface IActorQuerySourceIdentifyCottasArgs extends IActorQuerySourceId
   /**
    * How COTTAS files are read: `native` decodes their Parquet pages directly, `duckdb` translates
    * every operation into SQL for DuckDB, which must then be installed.
-   * @default {duckdb}
+   * @default {native}
    */
   backend: CottasBackend;
   /**
