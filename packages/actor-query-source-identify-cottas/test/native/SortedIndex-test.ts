@@ -138,7 +138,7 @@ describe('SortedIndex', () => {
       expect(target.tryRanges(keys, new Map())).toBeInstanceOf(MissingChunk);
       const ranges = await target.ranges(keys);
       expect(target.tryRanges(keys, new Map())).toEqual(ranges);
-      await expect(target.isSorted(0, 3)).resolves.toBe(true);
+      await expect(target.isSorted(0)).resolves.toBe(true);
     });
 
     it('reports data it needs again after the cache dropped it', async() => {
@@ -168,23 +168,64 @@ describe('SortedIndex', () => {
 
     it('marks its row groups unsorted', async() => {
       const target = await index(shuffledPath);
-      const sorted = await Promise.all(target.file.meta.rowGroups.map((_group, group) => target.isSorted(group, 3)));
+      const sorted = await Promise.all(target.file.meta.rowGroups.map((_group, group) => target.isSorted(group)));
       expect(sorted).toContain(false);
       expect((await target.ranges([ exact('<urn:a>') ])).some(range => !range.exact)).toBe(true);
     });
   });
 
-  it('treats a row group whose second component is out of order as unsorted', async() => {
+  it('treats a run whose second component is out of order as unsorted', async() => {
     // Sorted by subject, but not by predicate within a subject.
     const path = join(directory, 'half-sorted.cottas');
     const connection = await instance.connect();
     await connection.run(`COPY (SELECT * FROM data ORDER BY s, p DESC) TO '${path}' (FORMAT PARQUET)`);
     connection.closeSync();
     const target = await index(path);
-    await expect(target.isSorted(0, 1)).resolves.toBe(true);
-    await expect(target.isSorted(0, 2)).resolves.toBe(false);
-    await expect(target.isSorted(0, 1)).resolves.toBe(false);
+    await expect(target.isSorted(0)).resolves.toBe(true);
+    const [ run ] = await target.ranges([ exact('<urn:a>') ]);
+    await expect(target.isRunSorted(run, 1)).resolves.toBe(false);
+    await expect(target.isRunSorted(run, 1)).resolves.toBe(false);
     const keys = [ exact('<urn:a>'), exact('<urn:p1>') ];
+    expect((await target.ranges(keys)).every(range => !range.exact)).toBe(true);
+    expect((await lookup(target, keys)).sort()).toEqual((await reference(path, [ 's', 'p', 'o' ], keys)).sort());
+  });
+
+  it('checks a run only once it is searched, and remembers runs found sorted', async() => {
+    // Sorted, except for the predicates of one subject.
+    const path = join(directory, 'one-run-unsorted.cottas');
+    const connection = await instance.connect();
+    await connection.run(`COPY (SELECT * FROM data ORDER BY s, CASE WHEN s = '<urn:a>' THEN p END DESC, p, o)
+      TO '${path}' (FORMAT PARQUET)`);
+    connection.closeSync();
+    const cache = new ChunkCache<ColumnChunk>(1024 * 1024);
+    const target = new SortedIndex(await ParquetFile.open(path), [ 's', 'p', 'o' ], cache);
+    for (const keys of [[ exact('<urn:b>'), exact('<urn:p1>') ], [ exact('<urn:a>'), exact('<urn:p1>') ]]) {
+      expect((await lookup(target, keys)).sort()).toEqual((await reference(path, [ 's', 'p', 'o' ], keys)).sort());
+    }
+    const [ sorted ] = await target.ranges([ exact('<urn:b>') ]);
+    await expect(target.isRunSorted(sorted, 1)).resolves.toBe(true);
+    expect((await target.ranges([ exact('<urn:b>'), exact('<urn:p1>') ])).every(range => range.exact)).toBe(true);
+    expect((await target.ranges([ exact('<urn:a>'), exact('<urn:p1>') ])).every(range => !range.exact)).toBe(true);
+    // A remembered run needs no data to be checked again, unlike a run never searched.
+    const [ other ] = await target.ranges([ exact('<urn:g1>') ]);
+    cache.clear();
+    expect(target.tryIsRunSorted(sorted, 1, new Map())).toBe(true);
+    expect(target.tryIsRunSorted(other, 1, new Map())).toBeInstanceOf(MissingChunk);
+  });
+
+  it('treats a run with a null value as unsorted', async() => {
+    const path = join(directory, 'null-predicate.cottas');
+    const connection = await instance.connect();
+    await connection.run(`COPY (SELECT * FROM (VALUES ('<urn:a>', NULL, '<urn:o>'), ('<urn:b>', '<urn:p>', '<urn:o>'),
+      ('<urn:b>', NULL, '<urn:o>')) t(s, p, o)) TO '${path}' (FORMAT PARQUET)`);
+    connection.closeSync();
+    const target = await index(path);
+    await expect(target.isSorted(0)).resolves.toBe(true);
+    for (const subject of [ '<urn:a>', '<urn:b>' ]) {
+      const [ run ] = await target.ranges([ exact(subject) ]);
+      await expect(target.isRunSorted(run, 1)).resolves.toBe(false);
+    }
+    const keys = [ exact('<urn:a>', '<urn:b>'), exact('<urn:p>') ];
     expect((await lookup(target, keys)).sort()).toEqual((await reference(path, [ 's', 'p', 'o' ], keys)).sort());
   });
 
@@ -198,10 +239,8 @@ describe('SortedIndex', () => {
     connection.closeSync();
     for (const file of [ path, `${path}.first` ]) {
       const target = await index(file);
-      await expect(target.isSorted(0, 1)).resolves.toBe(false);
+      await expect(target.isSorted(0)).resolves.toBe(false);
     }
-    const target = await index(path, [ 's', 'p', 'o' ]);
-    await expect(target.isSorted(0, 2)).resolves.toBe(false);
   });
 
   it('forgets the runs of values once it has remembered too many', async() => {

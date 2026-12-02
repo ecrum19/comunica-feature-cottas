@@ -72,17 +72,22 @@ export async function withChunks<T>(
 /** The most exact values whose runs an index remembers; see {@link SortedIndex.tryLeadingRuns}. */
 const LEADING_RUNS_SIZE = 65_536;
 
-/** Sortedness of a row group found to be false; see {@link SortedIndex.isSorted}. */
-const UNSORTED = -1;
+/** Whether the leading component of a row group is sorted; see {@link SortedIndex.isSorted}. */
+enum Sortedness {
+  Unchecked,
+  Sorted,
+  Unsorted,
+}
 
 /**
  * One COTTAS file read as an index: its rows sorted by a known order of components.
  *
  * A pattern whose bound components form a prefix of the order matches one contiguous run of rows,
  * found by binary search, so counting it and slicing pages out of it need no scan. Sortedness is
- * never trusted blindly: each row group is checked once, component by component, the first time a
- * search relies on that component, in time linear in its rows. A row group that turns out not to
- * be sorted is scanned instead, so a mislabelled file costs speed but never correctness.
+ * never trusted blindly, but checked the first time a search relies on it, in time linear in the rows
+ * checked: the leading component of a whole row group, and each further component only within the
+ * runs of rows a search narrows into. Rows that turn out not to be sorted are scanned instead, so a
+ * mislabelled file costs speed but never correctness.
  *
  * Row groups are searched independently: statistics only rule out groups that cannot hold a key, so
  * the order between row groups does not matter.
@@ -92,8 +97,13 @@ export class SortedIndex {
   /** The index order, most significant component first. */
   public readonly order: CottasColumn[];
   private readonly cache: ChunkCache<ColumnChunk>;
-  /** Per row group, how many leading components are known to be sorted, or {@link UNSORTED}. */
-  private readonly sortedDepth: Int8Array;
+  /** Per row group, whether its leading component is sorted. */
+  private readonly leadingSorted: Int8Array;
+  /**
+   * Per row group and component after the leading one, one bit per row: set on the first row of each
+   * run of rows found sorted in that component; see {@link tryIsRunSorted}.
+   */
+  private readonly sortedRuns: (Uint8Array | undefined)[] = [];
   /**
    * Whether the statistics of the leading column show the row groups in order: each group's exact
    * maximum no greater than the next group's minimum. They then bound a binary search over groups.
@@ -110,7 +120,7 @@ export class SortedIndex {
     this.file = file;
     this.order = order;
     this.cache = cache;
-    this.sortedDepth = new Int8Array(file.meta.rowGroups.length);
+    this.leadingSorted = new Int8Array(file.meta.rowGroups.length);
     const chunks = file.meta.rowGroups.map(group => group.columns[order[0]]!);
     this.groupsOrdered = chunks.every((chunk, index) => chunk.min !== undefined && chunk.max !== undefined &&
       chunk.maxIsExact && (index === 0 || compareCodePoints(chunks[index - 1].max!, chunk.min) <= 0));
@@ -196,7 +206,7 @@ export class SortedIndex {
     for (let depth = 1; depth < keys.length; depth++) {
       const next: IRowRange[] = [];
       for (const range of current) {
-        const sorted = range.exact && this.tryIsSorted(range.group, depth + 1, loaded);
+        const sorted = range.exact && this.tryIsRunSorted(range, depth, loaded);
         if (sorted instanceof MissingChunk) {
           return sorted;
         }
@@ -238,7 +248,7 @@ export class SortedIndex {
     }
     const runs: IRowRange[] = [];
     for (const group of this.candidateGroups(key)) {
-      const sorted = this.tryIsSorted(group, 1, loaded);
+      const sorted = this.tryIsSorted(group, loaded);
       if (sorted instanceof MissingChunk) {
         return sorted;
       }
@@ -313,68 +323,83 @@ export class SortedIndex {
     return candidates;
   }
 
-  /** Whether the first `depth` components of a row group are sorted; see {@link tryIsSorted}. */
-  public async isSorted(group: number, depth: number): Promise<boolean> {
-    return withChunks(loaded => this.tryIsSorted(group, depth, loaded));
+  /** Whether the leading component of a row group is sorted; see {@link tryIsSorted}. */
+  public async isSorted(group: number): Promise<boolean> {
+    return withChunks(loaded => this.tryIsSorted(group, loaded));
+  }
+
+  /** Whether the leading component of a row group is sorted, checking it once if needed. */
+  public tryIsSorted(group: number, loaded: LoadedChunks): boolean | MissingChunk {
+    if (this.leadingSorted[group] === Sortedness.Unchecked) {
+      const chunk = this.peekChunk(group, this.order[0], loaded);
+      if (!chunk) {
+        return new MissingChunk(this, group, this.order[0]);
+      }
+      this.leadingSorted[group] = isSortedRun(chunk, 0, this.groupSize(group)) ?
+        Sortedness.Sorted :
+        Sortedness.Unsorted;
+    }
+    return this.leadingSorted[group] === Sortedness.Sorted;
+  }
+
+  /** Whether a component is sorted within a run of rows; see {@link tryIsRunSorted}. */
+  public async isRunSorted(range: IRowRange, depth: number): Promise<boolean> {
+    return withChunks(loaded => this.tryIsRunSorted(range, depth, loaded));
   }
 
   /**
-   * Whether the first `depth` components of a row group are sorted, checking them if needed.
+   * Whether component `depth` of the order is sorted within `range`, the whole run of rows of a row
+   * group that hold the same values in the components before it, checking it if needed.
    *
-   * Component k is sorted when every two consecutive rows that agree on the components before it
-   * hold non-decreasing values in it. Null values are never sorted: COTTAS files have none in
-   * `s`, `p` or `o`, so a null there means the file is not what it claims to be.
+   * Checking whole row groups, as for the leading component, made the last components of a cold
+   * index cost more than decoding them, while a lookup narrows into a few runs. Runs found sorted are
+   * remembered by their first row, which identifies a run of a given component; others are checked
+   * again on every search, which then scans them, so a check never costs more than the scan.
    */
-  public tryIsSorted(group: number, depth: number, loaded: LoadedChunks): boolean | MissingChunk {
-    while (this.sortedDepth[group] !== UNSORTED && this.sortedDepth[group] < depth) {
-      const level = this.sortedDepth[group];
-      const chunks: ColumnChunk[] = [];
-      for (const column of this.order.slice(0, level + 1)) {
-        const chunk = this.peekChunk(group, column, loaded);
-        if (!chunk) {
-          return new MissingChunk(this, group, column);
-        }
-        chunks.push(chunk);
-      }
-      this.sortedDepth[group] = isSortedLevel(chunks) ? level + 1 : UNSORTED;
+  public tryIsRunSorted(range: IRowRange, depth: number, loaded: LoadedChunks): boolean | MissingChunk {
+    const { group, start, end } = range;
+    const key = group * this.order.length + depth;
+    let runs = this.sortedRuns[key];
+    if (runs && (runs[start >>> 3] & (1 << (start & 7))) !== 0) {
+      return true;
     }
-    return this.sortedDepth[group] !== UNSORTED;
+    const chunk = this.peekChunk(group, this.order[depth], loaded);
+    if (!chunk) {
+      return new MissingChunk(this, group, this.order[depth]);
+    }
+    if (!isSortedRun(chunk, start, end)) {
+      return false;
+    }
+    if (!runs) {
+      runs = new Uint8Array((this.groupSize(group) + 7) >>> 3);
+      this.sortedRuns[key] = runs;
+    }
+    runs[start >>> 3] |= 1 << (start & 7);
+    return true;
   }
 }
 
 /**
- * Whether the last of `chunks` is non-decreasing within every run of rows the others agree on.
- * The others must already be known to be sorted.
+ * Whether rows `[start, end)` of a chunk hold non-decreasing values. Null values are never sorted:
+ * COTTAS files have none in `s`, `p` or `o`, so a null there means the file is not what it claims
+ * to be.
  */
-function isSortedLevel(chunks: ColumnChunk[]): boolean {
-  const level = chunks.length - 1;
-  const chunk = chunks[level];
+function isSortedRun(chunk: ColumnChunk, start: number, end: number): boolean {
   const { ids } = chunk;
-  if (ids.length > 0 && ids[0] < 0) {
+  let previous = ids[start];
+  if (previous < 0) {
     return false;
   }
-  for (let row = 1; row < ids.length; row++) {
-    const previous = ids[row - 1];
+  for (let row = start + 1; row < end; row++) {
     const id = ids[row];
-    if (id < 0) {
-      return false;
-    }
-    if (previous !== id) {
-      let samePrefix = true;
-      for (let index = 0; index < level && samePrefix; index++) {
-        samePrefix = sameValue(chunks[index], row - 1, row);
-      }
-      if (samePrefix && chunk.compare(previous, id) > 0) {
+    if (id !== previous) {
+      if (id < 0 || chunk.compare(previous, id) > 0) {
         return false;
       }
+      previous = id;
     }
   }
   return true;
-}
-
-/** Whether two rows of a chunk hold the same value; distinct ids may still name equal strings. */
-function sameValue(chunk: ColumnChunk, row: number, other: number): boolean {
-  return chunk.equal(chunk.ids[row], chunk.ids[other]);
 }
 
 /**

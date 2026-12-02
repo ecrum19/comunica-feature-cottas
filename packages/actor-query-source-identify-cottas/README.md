@@ -25,8 +25,9 @@ when the file is opened, with `unsupported Parquet feature <name>`. Opening a fi
 * **Sorted indexes.** A COTTAS file is sorted by its index order, so a pattern whose bound components
   lead that order matches one contiguous run of rows, found by binary search. Counts are the length of
   the run and pages are slices of it. The order comes from the file's `index` key/value metadata, or
-  else from its name. Each row group is checked to be sorted the first time a search relies on it, and
-  one that is not is scanned instead, so a mislabelled file is slower, never wrong. Values compare in
+  else from its name. Sortedness is checked the first time a search relies on it: the leading
+  component per row group, later components only within the runs a search narrows into. Rows that are
+  not sorted are scanned instead, so a mislabelled file is slower, never wrong. Values compare in
   Unicode code point order, which is the UTF-8 byte order the files are sorted in.
 * **Decoded data cache.** Decoded column chunks are kept across queries in one cache shared by all
   files, bounded by `cacheSize`. Values stay UTF-8 bytes until a string of one is needed. The leading
@@ -85,39 +86,40 @@ installed. DuckDB applies bound constants, graph constraints, and repeated-varia
 ### Join push-down
 
 The actor accepts a join of triple patterns as well as a single pattern, so a basic graph pattern
-reaches the source whole and is answered by **one** DuckDB query rather than a lookup per
-intermediate binding. Each pattern becomes an alias over the index best suited to its own bound
-components; a variable's first occurrence fixes the column it projects from and every later
-occurrence becomes an equality against it, which is exactly SPARQL's join condition because join
-equality is term equality and terms are stored as canonical N-Triples strings.
+reaches the source whole and is joined there rather than by a lookup per intermediate binding sent
+from the engine. A variable's first occurrence fixes the value it takes, and every later occurrence
+must hold the same stored string, which is exactly SPARQL's join condition because join equality is
+term equality and terms are stored as canonical N-Triples strings. The native backend evaluates the
+join as described [above](#native); the DuckDB backend compiles it into one SQL query, each pattern
+an alias over the index best suited to its bound components.
 
-Results stream: the join holds one DuckDB streaming result on its own connection and fetches chunks
-as the consumer reads. Paging a join with `LIMIT`/`OFFSET` would re-execute it once per page.
+Results stream: a join is evaluated as it is read, never paged with `LIMIT`/`OFFSET`, which would
+evaluate it again for every page. With `joinPushDown` set to `false`, only single patterns reach the
+source and the engine joins them itself.
 
 Only joins are pushed down. `FILTER`, `ORDER BY` and aggregates are left to Comunica, because
-SPARQL compares those by value with three-valued logic where SQL would compare strings.
+SPARQL compares those by value with three-valued logic where the source compares stored strings.
 
 ### Pushed bindings (federation)
 
 When a query spans several sources, Comunica joins across them with bind joins: the bindings of
-one side are pushed into the source of the other. Every DuckDB query over Parquet has a fixed cost
-of several milliseconds however few rows it returns, so pushing one binding per query would make
-that ruinous. The selector shape therefore accepts `joinBindings` and `filterBindings` for patterns
-and joins of patterns, and a whole **block** of bindings is answered by one query:
+one side are pushed into the source of the other. Answering one binding at a time would repeat the
+fixed cost of each lookup, especially with DuckDB, where every query costs several milliseconds. The
+selector shape therefore accepts `joinBindings` and `filterBindings` for patterns and joins of
+patterns, and a whole **block** of bindings is answered at once:
 
-* The bindings become a `VALUES` relation keyed by their position in the block, joined with the
-  pattern on the variables they bind. Solutions come back tagged with that position and are merged
-  with the full binding in JavaScript, so variables the pattern does not mention never reach SQL.
-* A binding may leave a shared variable unbound, which matches anything. Bindings are grouped by
-  which variables they bind, one equi-join per group combined with `UNION ALL`, so DuckDB can hash
-  every comparison.
-* Every legal spelling of a bound term is a separate `VALUES` row; language tags compare
-  case-insensitively, as for constants.
+* Bindings are grouped by which variables they bind and how those compare, and each group is
+  evaluated once, with every term of its bindings as a lookup key (natively) or as a `VALUES`
+  relation joined with the pattern (DuckDB). Solutions are tagged with the position of the binding
+  they extend and merged with it in JavaScript, so variables the pattern does not mention are never
+  looked at.
+* A binding may leave a shared variable unbound, which matches anything; it then belongs to a group
+  of its own.
+* Every legal spelling of a bound term is looked up; language tags compare case-insensitively, as
+  for constants.
 * `filterBindings` is a semi-join (`EXISTS`): each solution is returned once, however many pushed
   bindings it is compatible with.
-* No `COUNT` is run per block; the bind join derives its cardinality from its entries.
-* The index is chosen by leading constants first, then by block-bound variables: values of a block
-  are scattered over the file, so they prune fewer row groups than one constant does.
+* No count is run per block; the bind join derives its cardinality from its entries.
 * Blank nodes arrive skolemized and scoped to the source they came from. The source looks up its
   own skolem id in the query context, turns its own blank nodes back into the ones in the file, and
   drops bindings holding a blank node of another source for a joined variable, since those can never
@@ -130,28 +132,30 @@ into the union of several sources a triple pattern becomes in a federation.
 
 A source may ship the same data in more than one row order. Beside `data.cottas` the actor looks
 for `data.posg.cottas` and `data.ospg.cottas`; each must be a complete COTTAS file with the same
-columns, differing only in row order.
+columns, differing only in row order. The native backend reads a file's order from its `index`
+key/value metadata where present.
 
 A pattern is answered from the order whose leading components are bound — `spog` for a bound
-subject, `posg` for a bound predicate, `ospg` for a bound object — so DuckDB can prune row groups
-on Parquet statistics instead of scanning. This is the selection rule used by nested-index triple
-stores such as [rdf-stores.js](https://github.com/rubensworks/rdf-stores.js). Siblings are
-optional: with only the primary file the actor behaves exactly as before.
+subject, `posg` for a bound predicate, `ospg` for a bound object — so it is narrowed down to a run of
+rows instead of scanned. This is the selection rule used by nested-index triple stores such as
+[rdf-stores.js](https://github.com/rubensworks/rdf-stores.js). Siblings are optional: with only the
+primary file, patterns whose bound components do not lead `spog` are scanned.
 
 ### Known performance characteristics
 
-Each iterator issues one exact `COUNT(*)` when it starts. Those results are cached per document
-behind a bounded LRU, which is safe because a COTTAS file is read-only for the lifetime of the
-source. With join push-down a query issues a handful of these rather than one per intermediate
-binding, so the cache matters much less than it used to.
+Each iterator asks for an exact count when it starts; the native backend reads it off the runs a
+pattern matches, the DuckDB backend runs a `COUNT(*)`. Counts are cached per document behind a bounded
+LRU, which is safe because a COTTAS file is read-only for the lifetime of the source. A join is
+counted exactly up to a budget of intermediate results by the native backend, and estimated beyond.
 
-Two further optimisations are deliberately not implemented:
+A cold query, the first one to touch a part of a file, decodes whole column chunks of that part: a
+COTTAS file holds one page per column chunk, so no reader can decode less. Later queries find them in
+the cache. With DuckDB, every query decodes again.
 
-* Counts and pages are serialised on one DuckDB connection per source, so concurrent triple
-  patterns over the same file do not overlap. Joins and pushed bindings stream on a connection of
-  their own.
-* Paging uses `LIMIT`/`OFFSET`. Growing page sizes removed the cost of re-scanning for a full
-  traversal, but a deep explicit `OFFSET` still has to skip every preceding row; a streaming cursor
-  per iterator would avoid that.
+With the DuckDB backend, counts and pages are serialised on one connection per source, and paging uses
+`LIMIT`/`OFFSET`, so a deep explicit `OFFSET` has to skip every preceding row; the native backend
+slices pages out of the runs it found.
 
-The package includes an independently produced `cottas-rs` fixture plus generated real-Parquet tests for literals, blank nodes, optional graphs, schema failures, cardinality, pagination, and cleanup.
+The package includes an independently produced `cottas-rs` fixture plus generated real-Parquet tests
+for literals, blank nodes, optional graphs, schema failures, cardinality, pagination, and cleanup, and
+a differential test that compares both backends on random patterns, joins and pushed bindings.
