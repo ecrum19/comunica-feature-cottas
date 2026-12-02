@@ -217,6 +217,14 @@ export class SortedIndex {
     for (let depth = 1; depth < keys.length; depth++) {
       const next: IRowRange[] = [];
       for (const range of current) {
+        // Statistics rule out row groups for later components too, not only for the leading one. They
+        // are only consulted before loading a chunk: a run of the leading component often spans row
+        // groups that hold no row of the next key, and loading those decoded whole column chunks for
+        // nothing, while a lookup in a loaded chunk costs less than the check.
+        const chunk = this.peekChunk(range.group, this.order[depth], loaded);
+        if (!chunk && !this.mayHold(range.group, depth, keys[depth])) {
+          continue;
+        }
         const sorted = range.exact && this.tryIsRunSorted(range, depth, loaded);
         if (sorted instanceof MissingChunk) {
           return sorted;
@@ -225,7 +233,6 @@ export class SortedIndex {
           next.push({ ...range, exact: false });
           continue;
         }
-        const chunk = this.peekChunk(range.group, this.order[depth], loaded);
         if (!chunk) {
           return new MissingChunk(this, range.group, this.order[depth]);
         }
@@ -246,6 +253,12 @@ export class SortedIndex {
     return current.length > 1 ?
       current.sort((left, right) => left.group - right.group || left.start - right.start) :
       current;
+  }
+
+  /** Whether the statistics of a row group allow component `depth` to hold any of `keys`. */
+  public mayHold(group: number, depth: number, keys: IIndexKey[]): boolean {
+    const chunk = this.file.meta.rowGroups[group].columns[this.order[depth]]!;
+    return keys.some(key => mayContain(chunk, key.value, !key.prefix));
   }
 
   /**

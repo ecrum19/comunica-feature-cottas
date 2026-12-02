@@ -213,6 +213,26 @@ describe('SortedIndex', () => {
     expect(target.tryIsRunSorted(other, 1, new Map())).toBeInstanceOf(MissingChunk);
   });
 
+  it('skips row groups whose statistics rule out a later key, before loading their data', async() => {
+    // One subject over three row groups, each holding other predicates.
+    const path = join(directory, 'one-subject.cottas');
+    const connection = await instance.connect();
+    await connection.run(`COPY (SELECT '<urn:s>' AS s, '<urn:p' || (i // 2048) || '>' AS p, '"' || i || '"' AS o
+      FROM range(6144) r(i) ORDER BY s, p, o) TO '${path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`);
+    connection.closeSync();
+    const target = await index(path);
+    expect(target.file.meta.rowGroups).toHaveLength(3);
+    const load = jest.spyOn(target, 'load');
+    const keys = [ exact('<urn:s>'), exact('<urn:p1>', '<urn:p9>') ];
+    const ranges = await target.ranges(keys);
+    expect(load.mock.calls.filter(([ , column ]) => column === 'p').map(([ group ]) => group)).toEqual([ 1 ]);
+    expect(ranges).toEqual([{ group: 1, start: 0, end: 2048, exact: true }]);
+    expect((await lookup(target, keys)).sort()).toEqual((await reference(path, [ 's', 'p', 'o' ], keys)).sort());
+    // Once the data is loaded, it is searched instead.
+    await target.load(0, 'p');
+    expect(target.tryRanges(keys, new Map())).toEqual(ranges);
+  });
+
   it('treats a run with a null value as unsorted', async() => {
     const path = join(directory, 'null-predicate.cottas');
     const connection = await instance.connect();
