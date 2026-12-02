@@ -9,7 +9,8 @@ All notable changes to this project will be documented in this file.
   * Join actor `@comunica/actor-rdf-join-inner-multi-bind-sources`, which replaces `bind-source` in the engine: it binds blocks of 256 bindings into one source, or into every branch of the union a pattern becomes when it matches several sources, binding one at a time only into sources that can not take a block
   * Blank nodes stay correct across sources: a source turns its own skolemized blank nodes back into the ones in its file, and bindings holding blank nodes are never merged by another source
 * `requestTime` parameter, defaulting to `10` ms, reported in the metadata of every pattern so that join planning charges a bind join for each query it sends
-* Federation benchmark harness in `performance/federation`
+* Federation benchmark harness in `performance/federation`, timing queries cold or, with `WARM=1`, warm in one process
+* Micro-benchmarks of single document operations in `performance/native`
 
 ### Changed
 * Comunica dependencies are aligned with version `5.5.0`, and the engine configuration follows the 5.5 defaults (`config-default-v5-4-1.json`): merge and index nested-loop joins, the composite-file and service-executor source actors, union ordering, and sampled warm-up queries
