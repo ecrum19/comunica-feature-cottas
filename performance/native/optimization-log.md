@@ -166,6 +166,29 @@ Joining in the source wins on every CI benchmark, most on large stars (C3). Sing
 on subject partitions, mainly F5 (`subj4`: 595 against 49 ms) and S1 (102 against 51 ms), where a
 pattern matches every partition and Comunica plans across them better than one join pushed into each.
 
+## Merge joins in Comunica over the stored order (prototype, not merged)
+
+Comunica's merge join only takes streams in its `termOrder` (`compareTerms`: term type, then value).
+COTTAS files are sorted on their stored N-Triples strings, which is another order: the closing `>`
+of an IRI puts `<wsdbm:User100>`, `<wsdbm:User10>`, `<wsdbm:User1>` in that order in WatDiv's `spog`.
+A prototype, kept on a local branch (`prototype/stored-order-merge-join`, commit 377ee62), lets the
+source declare a pattern's order in stored strings and seek within it. A merge join actor then compares
+keys by those strings, with Comunica's `MergeJoinIterator` and cost model. Measured with
+`joinPushDown: false`:
+
+* Where it applies, intersecting two sorted runs (`?v0 nationality Country1 . ?v0 type Role2`), warm:
+  5 ms on WatDiv-10 and 29–42 ms on WatDiv-100. Comunica's other joins take 7–11 and 590–630 ms, the
+  join in the source 3 ms and 1.1–1.2 s. The planner only chooses it once
+  `multi-smallest-filter-bindings` is removed.
+* It never applies on the CI benchmarks: Comunica plans every WatDiv template and BSBM query with
+  filter bindings, bind joins or its multi-way index nested-loop join first, and stars such as C3 cannot
+  be merged, as `?s p ?o` comes from `posg` sorted by object first. Totals without and with the actor:
+  WatDiv-10 898 / 964 ms, BSBM-1k 88 / 90 ms, BSBM-10k 390 / 454 ms; results equal DuckDB's.
+* A first version lost a result on BSBM-10k Q3. `multi-smallest-filter-bindings` replaces a stream by
+  an unsorted union of filtered streams but keeps its metadata, order included, so it must not be
+  trusted. This would affect Comunica's own merge join too, for any source that accepts filter bindings
+  and declares `termOrder`.
+
 ## Attempts
 
 Warm times are medians of five runs in one process (`WARM=1`), on WatDiv-10 unless said otherwise.
