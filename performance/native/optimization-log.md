@@ -189,6 +189,60 @@ keys by those strings, with Comunica's `MergeJoinIterator` and cost model. Measu
   trusted. This would affect Comunica's own merge join too, for any source that accepts filter bindings
   and declares `termOrder`.
 
+**Letting Comunica's planner choose it** (local branch `prototype/merge-planner-2`, commit 9742263, on
+top of attempt 21). Comunica's costs never favoured a merge, because they misjudge what each join
+costs here: a binding pushed by `multi-smallest-filter-bindings` costs 20–22 µs to look up, a row read
+by a merge 1.6–3 µs, and each merge 5–8 ms to set up. The prototype therefore:
+
+* charges `multi-smallest-filter-bindings` 6 more iterations per binding of its smallest entry;
+* charges both merge actors 2,000 iterations for their setup;
+* adds an n-ary merge over the stored order, for three or more entries of which at least two share
+  their first variable in stored order, the rest joined by the mediator;
+* counts a pattern with pushed values in the index that decodes less (this became attempt 21, kept).
+
+Shapes the merge is meant for, `joinPushDown: false`, warm, two runs each, with today's actors and
+with the planner, next to the join in the source (the default):
+
+| Shape | results | today | planner | planner's plan | in the source |
+| --- | ---: | ---: | ---: | --- | ---: |
+| WatDiv-100, small × large run | 536 | 47–51 ms | 32–38 ms | bind joins | 19–23 ms |
+| WatDiv-100, large × large run | 9,641 | 409–420 ms | 150–155 ms | merge | 121–140 ms |
+| WatDiv-100, large × large run, second | 8,702 | 359–384 ms | 159–239 ms | merge | 144–152 ms |
+| WatDiv-100, three runs | 238 | 62–83 ms | 77–108 ms | n-ary merge | 23–33 ms |
+| WatDiv-100, two runs and a free pattern | 3,840 | 1,645–1,698 ms | 1,405–1,458 ms | n-ary merge, bind joins | 1,268–1,317 ms |
+| BSBM-10k, small × large run | 36 | 5 ms | 4–5 ms | bind joins | 3 ms |
+| BSBM-10k, large × large run | 10,000 | 215–217 ms | 32 ms | merge | 72–89 ms |
+| BSBM-10k, three runs | 6 | 6 ms | 3 ms | index nested loop | 3 ms |
+
+CI benchmarks with jbr, same session, with single patterns (`joinPushDown: false`), totals (medians).
+jbr's endpoint builds the engine from the JSON config when it starts, so each variant is a config:
+today's actors, today's with only the cost of `multi-smallest-filter-bindings` corrected, the merge
+actors only, and all of the planner. A first comparison swapped the compiled engine instead, which the
+endpoint never loads, so both of its sides ran the planner; it is discarded. Every result equals
+DuckDB's.
+
+| Benchmark | today | filter-bindings cost only | merges only | planner |
+| --- | ---: | ---: | ---: | ---: |
+| WatDiv-10 | 950 ms (7.7) | 467 ms (6.5) | 928 ms (8.2) | 471 ms (6.5) |
+| WatDiv-100 | 35,981 ms (27.3) | | | 36,949 ms (26.5) |
+| BSBM-1k | 94 ms (8.3) | 82 ms (7.5) | 93 ms (8.0) | 92 ms (8.8) |
+| BSBM-10k | 445 ms (19.4) | 431 ms (16.4) | 462 ms (18.7) | 459 ms (17.0) |
+
+* **The merge actors do nothing on the CI benchmarks:** with merges only, every total stays within
+  noise of today's. They win on the shapes above, which these queries do not contain.
+* **The cost correction halves WatDiv-10:** C3 761 → 296 ms, as Comunica then joins part of the star
+  with its index nested-loop join instead of pushing bindings. WatDiv-100's C3 (34–35 s) does not
+  gain, and on WatDiv-100 only S2 (237 → 182 ms), C2 (260 → 332 ms) and F3 (24 → 30 ms) move by more
+  than 20%.
+* **Federation, single patterns** (sequential runs): warm 6.1 → 4.9 s with the planner, mostly C3 on
+  `single` (648 → 211 ms) and `pred2` (581 → 229 ms); cold 79.9 s in both.
+* **With the default `joinPushDown: true`** the planner changes nothing beyond noise: WatDiv-10 257 →
+  265 ms, BSBM-1k 54 → 58, BSBM-10k 346 → 341, WatDiv-100 3,509 → 3,908 (C3 2.8 → 3.1 s, which uses no
+  Comunica join; no other template over 20%); federation warm 5.7 → 5.8 s, cold 83.8 → 82.3 s.
+
+Not merged: the merge actors add a package for no gain on the benchmarks, and the cost correction only
+matters with `joinPushDown: false`. Both belong in Comunica rather than in this source, if anywhere.
+
 ## Attempts
 
 Warm times are medians of five runs in one process (`WARM=1`), on WatDiv-10 unless said otherwise.
