@@ -159,6 +159,11 @@ export class SortedIndex {
     return this.chunkKeys[group][column];
   }
 
+  /** Whether a chunk is in the cache, without counting that as a use. */
+  public isCached(group: number, column: CottasColumn): boolean {
+    return this.cache.has(this.chunkKey(group, column));
+  }
+
   /** A chunk if it is loaded, without waiting. */
   public peekChunk(group: number, column: CottasColumn, loaded: LoadedChunks): ColumnChunk | undefined {
     const key = this.chunkKey(group, column);

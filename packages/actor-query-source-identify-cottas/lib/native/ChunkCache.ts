@@ -50,6 +50,11 @@ export class ChunkCache<T> {
     this.evict();
   }
 
+  /** Whether a value is cached, without marking it as used. */
+  public has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
   /** Return a cached value, marking it as used. */
   public get(key: string): T | undefined {
     const entry = this.entries.get(key);

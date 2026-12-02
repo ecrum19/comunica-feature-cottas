@@ -1,7 +1,7 @@
 import type { IJoinPlan } from './JoinPlanner';
 import type { IPreparedPattern, PatternMatcher, RowCheck, RowColumns, SlotValue } from './PatternMatcher';
 import { passes } from './PatternMatcher';
-import type { IRowRange, LoadedChunks } from './SortedIndex';
+import type { IIndexKey, IRowRange, LoadedChunks } from './SortedIndex';
 import { MissingChunk, withChunks } from './SortedIndex';
 
 /** Intermediate solutions are passed from one step to the next in batches of this many. */
@@ -67,6 +67,7 @@ export interface IJoinProgress {
 export class JoinExecutor {
   private readonly matcher: PatternMatcher;
   private readonly steps: IPreparedPattern[];
+  private readonly alternatives: (IPreparedPattern | undefined)[];
   private readonly slotCount: number;
   private readonly hashTables: (IHashTable | null | undefined)[];
   /** How far the evaluation got, tracked whether it counts or produces solutions. */
@@ -91,6 +92,7 @@ export class JoinExecutor {
   public constructor(matcher: PatternMatcher, plan: IJoinPlan, slotCount: number) {
     this.matcher = matcher;
     this.steps = plan.steps;
+    this.alternatives = plan.alternatives;
     this.slotCount = slotCount;
     this.hashTables = Array.from({ length: plan.steps.length });
     this.sortSlot = plan.steps[1]?.keys.find((key): key is number => typeof key === 'number');
@@ -151,7 +153,7 @@ export class JoinExecutor {
    * handed on in the middle of a run without materializing the rest of it.
    */
   private async* extend(step: number, inputs: SlotValue[][]): AsyncGenerator<SlotValue[][]> {
-    const prepared = this.steps[step];
+    const prepared = this.choose(step, inputs);
     const last = step === this.steps.length - 1;
     const batchSize = step === 0 && this.sortSlot !== undefined ? SORT_SIZE : BATCH_SIZE;
     const counting = this.budget !== undefined;
@@ -179,7 +181,7 @@ export class JoinExecutor {
           }
         }
       } else {
-        const ranges = await this.ranges(step, input);
+        const ranges = await this.ranges(prepared, input);
         for (const range of ranges) {
           if (step === 0) {
             progress.firstRows += range.end - range.start;
@@ -280,12 +282,33 @@ export class JoinExecutor {
   }
 
   /** The runs a step matches for one solution, loading what the lookup needs. */
-  private async ranges(step: number, input: SlotValue[]): Promise<IRowRange[]> {
-    const prepared = this.steps[step];
+  private async ranges(prepared: IPreparedPattern, input: SlotValue[]): Promise<IRowRange[]> {
     const ranges = this.matcher.tryRanges(prepared, input, NOTHING_LOADED);
     return ranges instanceof MissingChunk ?
       withChunks(loaded => this.matcher.tryRanges(prepared, input, loaded)) :
       ranges;
+  }
+
+  /**
+   * The way a step looks up one batch: the index the planner chose, or the alternative led by the
+   * step's constants, whichever decodes fewer bytes not cached yet.
+   *
+   * Looking a step's bound values up in one index reaches a row group per value, scattered over the
+   * file, while its constants may form one run in another index, in which the values are looked up.
+   * Which is cheaper depends on what is decoded already: the run when the values spread over many row
+   * groups no other step needs (the users of one nationality on WatDiv-100), the values when their row
+   * groups are cached anyway, as when a star's other steps read them (BSBM's products). Once every
+   * chunk is cached, both cost about the same and the planner's choice stands.
+   */
+  private choose(step: number, inputs: SlotValue[][]): IPreparedPattern {
+    const prepared = this.steps[step];
+    const alternative = this.alternatives[step];
+    if (!alternative) {
+      return prepared;
+    }
+    // The run of constants is cheap to estimate; the scattered values are only estimated as far as needed.
+    const run = uncachedBytes(alternative, inputs, Number.POSITIVE_INFINITY);
+    return uncachedBytes(prepared, inputs, run) > run ? alternative : prepared;
   }
 
   /** The columns a run is read with, loading them if needed. */
@@ -305,7 +328,7 @@ export class JoinExecutor {
     let table = this.hashTables[step];
     if (table === undefined) {
       table = null;
-      const ranges = prepared.keys.some(key => typeof key === 'number') ? [] : await this.ranges(step, []);
+      const ranges = prepared.keys.some(key => typeof key === 'number') ? [] : await this.ranges(prepared, []);
       if (ranges.length > 0 && ranges.reduce((sum, range) => sum + range.end - range.start, 0) <= HASH_LIMIT) {
         table = await this.buildHashTable(prepared, ranges);
       }
@@ -404,4 +427,55 @@ function compareSlotValues(left: SlotValue, right: SlotValue): number {
   const leftText = String(left);
   const rightText = String(right);
   return leftText < rightText ? -1 : Number(leftText > rightText);
+}
+
+/** The most distinct values of a batch whose row groups are estimated; see {@link uncachedBytes}. */
+const ESTIMATE_VALUES = 64;
+
+/**
+ * The bytes, as stored, of the chunks a step would read for a batch and that are not cached: in every
+ * row group its first key may be found in, as far as the statistics tell, narrowed by its further
+ * constant keys. Only the first {@link ESTIMATE_VALUES} distinct keys are looked at, which bounds the
+ * cost of estimating per batch, and counting stops once more than `limit` bytes are found.
+ */
+function uncachedBytes(prepared: IPreparedPattern, inputs: SlotValue[][], limit: number): number {
+  const { index, keys } = prepared;
+  // Only steps with a bound component have an alternative index, so there is a first key.
+  const first = keys[0];
+  let leading: IIndexKey[];
+  if (typeof first === 'number') {
+    // A slot holding the default graph is never looked up.
+    leading = [ ...new Set(inputs.map(input => input[first])) ]
+      .filter((value): value is string => typeof value === 'string')
+      .map(value => ({ value, prefix: false }));
+  } else {
+    leading = first;
+  }
+  leading = leading.slice(0, ESTIMATE_VALUES);
+  let groups = new Set<number>();
+  for (const key of leading) {
+    for (const group of index.candidateGroups(key)) {
+      groups.add(group);
+    }
+  }
+  for (let depth = 1; depth < keys.length; depth++) {
+    const key = keys[depth];
+    if (typeof key === 'number') {
+      break;
+    }
+    groups = new Set([ ...groups ].filter(group => index.mayHold(group, depth, key)));
+  }
+  const columns = new Set([ ...index.order.slice(0, keys.length), ...prepared.residualColumns ]);
+  let bytes = 0;
+  for (const group of groups) {
+    for (const column of columns) {
+      if (!index.isCached(group, column)) {
+        bytes += index.file.meta.rowGroups[group].columns[column]!.length;
+        if (bytes > limit) {
+          return bytes;
+        }
+      }
+    }
+  }
+  return bytes;
 }

@@ -8,6 +8,11 @@ import { withChunks } from './SortedIndex';
 /** A basic graph pattern ready to run: its patterns in evaluation order, each compiled for its turn. */
 export interface IJoinPlan {
   steps: IPreparedPattern[];
+  /**
+   * Per step, the same pattern looked up in the index led by its constants, where that is another
+   * index equally bound; the executor picks between the two per batch.
+   */
+  alternatives: (IPreparedPattern | undefined)[];
   /** The number of rows the first step matches, before any variable is bound. */
   firstCount: number;
 }
@@ -80,14 +85,18 @@ export async function planJoin(
   }
 
   const steps: IPreparedPattern[] = [];
+  const alternatives: (IPreparedPattern | undefined)[] = [];
   const before = new Set<number>();
   for (const index of order) {
-    steps.push(matcher.prepare(patterns[index], options, slotOf, before, constraints)!);
+    const step = matcher.prepare(patterns[index], options, slotOf, before, constraints)!;
+    const alternative = matcher.prepare(patterns[index], options, slotOf, before, constraints, true)!;
+    steps.push(step);
+    alternatives.push(alternative.index === step.index ? undefined : alternative);
     for (const slot of slotsOf[index]) {
       before.add(slot);
     }
   }
-  return { steps, firstCount: counts[order[0]] };
+  return { steps, alternatives, firstCount: counts[order[0]] };
 }
 
 /** The variable names of a pattern, in position order, each once. */

@@ -58,6 +58,8 @@ interface IBoundPosition {
   column: CottasColumn;
   match?: CottasTermMatch;
   slot?: number;
+  /** Whether the match comes from pushed bindings rather than from the pattern itself. */
+  constraint?: boolean;
 }
 
 const COLUMNS: CottasColumn[] = [ 's', 'p', 'o', 'g' ];
@@ -108,6 +110,8 @@ export class PatternMatcher {
    * @param slotOf The slot of each variable.
    * @param bound Slots bound by patterns evaluated before this one.
    * @param constraints Unbound slots whose value must match a term, as pushed bindings require.
+   * @param preferConstants Whether a tie between indexes goes to one led by the pattern's constants;
+   * see {@link chooseIndex}.
    */
   public prepare(
     pattern: ICottasJoinPattern,
@@ -115,6 +119,7 @@ export class PatternMatcher {
     slotOf: Map<string, number>,
     bound: Set<number> = new Set(),
     constraints: Map<number, CottasTermMatch> = new Map(),
+    preferConstants = false,
   ): IPreparedPattern | undefined {
     const terms = [ pattern.subject, pattern.predicate, pattern.object, pattern.graph ];
     const positions: IBoundPosition[] = [];
@@ -145,7 +150,7 @@ export class PatternMatcher {
           outputs.push({ column, slot });
           const constraint = constraints.get(slot);
           if (constraint) {
-            positions.push({ column, match: constraint });
+            positions.push({ column, match: constraint, constraint: true });
           }
         }
       } else if (isGraph && term.termType === 'DefaultGraph') {
@@ -162,7 +167,12 @@ export class PatternMatcher {
     const positionChecks = positions.map(positionCheck);
     checks.push(...positionChecks);
 
-    const { components, index } = this.chooseIndex(new Set(positions.map(position => position.column)));
+    const { components, index } = this.chooseIndex(
+      new Set(positions.map(position => position.column)),
+      new Set(preferConstants ?
+        positions.filter(position => position.match && !position.constraint).map(position => position.column) :
+          []),
+    );
     const keys: (IIndexKey[] | number)[] = [];
     const covered = new Set<RowCheck>();
     for (const component of components) {
@@ -204,16 +214,29 @@ export class PatternMatcher {
    * an order only helps while its components are bound from the front. On a tie, the first order
    * listed wins, which is the primary file.
    */
-  public chooseIndex(bound: Set<CottasColumn>): IIndexChoice {
+  public chooseIndex(bound: Set<CottasColumn>, constants: Set<CottasColumn> = new Set()): IIndexChoice {
     let best = this.indexes[0];
     let bestPrefix = -1;
+    let bestConstants = -1;
     for (const choice of this.indexes) {
       let prefix = 0;
       while (prefix < choice.components.length && bound.has(choice.components[prefix])) {
         prefix++;
       }
-      if (prefix > bestPrefix) {
+      // On a tie, an index whose leading constants fix every bound component but the last matches one
+      // contiguous run of the constants, such as the subjects of one type, in which every bound value is
+      // looked up, rather than a run per value scattered over the file. Constants that leave more open,
+      // such as a predicate alone, often match a run spanning many row groups, which is worse.
+      let leading = 0;
+      while (leading < prefix && constants.has(choice.components[leading])) {
+        leading++;
+      }
+      if (leading < prefix - 1) {
+        leading = 0;
+      }
+      if (prefix > bestPrefix || (prefix === bestPrefix && leading > bestConstants)) {
         bestPrefix = prefix;
+        bestConstants = leading;
         best = choice;
       }
     }

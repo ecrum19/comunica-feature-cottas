@@ -39,12 +39,12 @@ them, the mean time of each query template summed; medians over query instances.
 
 | Benchmark | DuckDB total | native total | DuckDB median | native median | slowest, DuckDB / native |
 | --- | ---: | ---: | ---: | ---: | --- |
-| WatDiv-10 | 2,565 ms | 290 ms | 77.2 ms | 4.3 ms | C3 708 / C3 210 ms |
-| WatDiv-100 | 9,373 ms | 4,719 ms | 134 ms | 12.8 ms | C3 5,993 / C3 3,047 ms |
-| BSBM-1k | 3,099 ms | 56 ms | 207 ms | 5.2 ms | Q8 973 / Q5 14 ms |
-| BSBM-10k | 4,895 ms | 329 ms | 280 ms | 13.1 ms | Q8 1,774 / Q1 102 ms |
+| WatDiv-10 | 2,565 ms | 279 ms | 77.2 ms | 4.0 ms | C3 708 / C3 201 ms |
+| WatDiv-100 | 9,373 ms | 3,710 ms | 134 ms | 12.2 ms | C3 5,993 / C3 3,132 ms |
+| BSBM-1k | 3,099 ms | 56 ms | 207 ms | 5.1 ms | Q8 973 / Q5 15 ms |
+| BSBM-10k | 4,895 ms | 382 ms | 280 ms | 13.5 ms | Q8 1,774 / Q1 112 ms |
 
-Peak RSS of the native endpoint: 1.11 GB on WatDiv-100, 1.03 GB on BSBM-10k.
+Peak RSS of the native endpoint: 1.05 GB on WatDiv-100, 1.04 GB on BSBM-10k.
 
 The federation suite (`performance/federation`) and the single operations of `micro.js` are in
 `optimization-log.md`.
@@ -53,9 +53,8 @@ The federation suite (`performance/federation`) and the single operations of `mi
 
 * **Cache size against working set.** WatDiv-100 decodes to 2.4 GB over its three index files and
   BSBM-10k to 1.7 GB. A cold query decodes whole column chunks, since DuckDB writes one page per
-  chunk. With 512 MB, WatDiv-100's C3 (658 MB of chunks) evicts what the next queries need, so S2,
-  L2, L5 and S4 start cold every jbr round and are 1.6–5.4× slower than DuckDB there. With
-  `cacheSize` 1024 every WatDiv-100 template is within 1.25× of DuckDB or faster, and the total is
-  1,672 ms; BSBM-10k drops to 135 ms.
+  chunk. With 512 MB, WatDiv-100's C3 (658 MB of chunks) evicts what the next queries need, so L5
+  starts cold every jbr round and is 2.3× slower than DuckDB there. With `cacheSize` 1024 every
+  WatDiv-100 template is within 1.25× of DuckDB or faster; BSBM-10k drops to 135 ms.
 * **Comunica's own work on large results.** Warm, most of WatDiv-10 C3 (48,802 results) is spent
   making bindings and passing them through iterators; the native backend's own share is smaller.
