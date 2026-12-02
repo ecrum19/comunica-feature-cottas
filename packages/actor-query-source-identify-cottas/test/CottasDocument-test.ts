@@ -1241,16 +1241,7 @@ describe('CottasDocument', () => {
       await document.close();
     });
 
-    it('closes its files when the document is closed', async() => {
-      const close = jest.spyOn(ParquetFile.prototype, 'close');
-      const document = await openNative(indexedPath);
-      await document.close();
-      expect(close).toHaveBeenCalledTimes(3);
-      await document.close();
-      expect(close).toHaveBeenCalledTimes(3);
-    });
-
-    it('closes the files it opened when a sibling index is invalid', async() => {
+    it('rejects an invalid sibling index', async() => {
       const primary = join(temporaryDirectory, 'native-mismatch.cottas');
       await createParquet(primary, 's VARCHAR, p VARCHAR, o VARCHAR', [[ '<urn:s>', '<urn:p>', '<urn:o>' ]]);
       await createParquet(
@@ -1258,9 +1249,7 @@ describe('CottasDocument', () => {
         's VARCHAR, p VARCHAR, o VARCHAR, g VARCHAR',
         [[ '<urn:s>', '<urn:p>', '<urn:o>', null ]],
       );
-      const close = jest.spyOn(ParquetFile.prototype, 'close');
       await expect(openNative(primary)).rejects.toThrow('but the primary file has');
-      expect(close).toHaveBeenCalledTimes(2);
     });
 
     it('stops a join that is being read when the document is closed', async() => {

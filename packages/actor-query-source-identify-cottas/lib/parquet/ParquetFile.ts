@@ -14,24 +14,31 @@ const ENCRYPTED_MAGIC = 'PARE';
 const TRAILER_SIZE = 8;
 
 /**
- * One open Parquet file, read with positional reads.
+ * One Parquet file, read with positional reads.
  *
  * Only the footer is read on opening. Column chunks are read and decoded on request, each with one
  * read of exactly its byte range, so a lookup touches only the row groups it needs. Caching decoded
  * chunks is left to the caller, which knows how they are used.
+ *
+ * The file is opened anew for each read rather than held open. Reads are rare once decoded data is
+ * cached, and a source that is dropped without being disposed then leaves no file descriptor for the
+ * garbage collector to close. Every read checks that the file has not changed since its footer was
+ * read, as its offsets would no longer be valid.
  */
 export class ParquetFile {
   public readonly path: string;
   public readonly meta: IParquetFileMeta;
   /** Identifies this version of the file, so a cached chunk is never served for a changed file. */
   public readonly identity: string;
-  private readonly handle: FileHandle;
+  private readonly size: number;
+  private readonly modified: number;
 
-  private constructor(path: string, handle: FileHandle, meta: IParquetFileMeta, identity: string) {
+  private constructor(path: string, meta: IParquetFileMeta, size: number, modified: number) {
     this.path = path;
-    this.handle = handle;
     this.meta = meta;
-    this.identity = identity;
+    this.size = size;
+    this.modified = modified;
+    this.identity = `${path}\u0000${size}\u0000${modified}`;
   }
 
   /**
@@ -59,10 +66,9 @@ export class ParquetFile {
         throw new Error('Parquet footer length exceeds the file size');
       }
       const footer = await read(handle, size - TRAILER_SIZE - footerLength, footerLength);
-      return new ParquetFile(path, handle, parseParquetMetadata(footer), `${path}\u0000${size}\u0000${mtimeMs}`);
-    } catch (error: unknown) {
+      return new ParquetFile(path, parseParquetMetadata(footer), size, mtimeMs);
+    } finally {
       await handle.close();
-      throw error;
     }
   }
 
@@ -70,17 +76,23 @@ export class ParquetFile {
   public async readColumnChunk(rowGroup: number, column: CottasColumn): Promise<IColumnChunkData> {
     const group = this.meta.rowGroups[rowGroup];
     const chunk = group.columns[column]!;
-    const bytes = await read(this.handle, chunk.offset, chunk.length);
+    const handle = await open(this.path, 'r');
+    let bytes: Buffer;
+    try {
+      const { size, mtimeMs } = await handle.stat();
+      if (size !== this.size || mtimeMs !== this.modified) {
+        throw new Error(`'${this.path}' changed since it was opened`);
+      }
+      bytes = await read(handle, chunk.offset, chunk.length);
+    } finally {
+      await handle.close();
+    }
     try {
       return decodeColumnChunk(bytes, chunk.codec, this.meta.optional.has(column), group.numRows);
     } catch (error: unknown) {
       throw new Error(`Unable to decode column '${column}' of row group ${rowGroup} in '${this.path}': ${
         (<Error> error).message}`);
     }
-  }
-
-  public async close(): Promise<void> {
-    await this.handle.close();
   }
 }
 

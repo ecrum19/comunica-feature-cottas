@@ -113,7 +113,6 @@ describe('SortedIndex', () => {
       expect((await lookup(target, keys)).sort())
         .toEqual((await reference(sortedPath, [ 's', 'p', 'o' ], keys)).sort());
       expect((await target.ranges(keys)).every(range => range.exact)).toBe(true);
-      await target.file.close();
     });
 
     it('finds the run of values starting with a prefix', async() => {
@@ -123,7 +122,6 @@ describe('SortedIndex', () => {
         expect((await lookup(target, keys)).sort())
           .toEqual((await reference(objectsPath, [ 'o', 's', 'p' ], keys)).sort());
       }
-      await target.file.close();
     });
 
     it('skips row groups whose statistics rule a key out', async() => {
@@ -132,7 +130,6 @@ describe('SortedIndex', () => {
       await target.ranges([ exact('<urn:a>') ]);
       const groups = new Set(load.mock.calls.map(([ group ]) => group));
       expect(groups.size).toBeLessThan(target.file.meta.rowGroups.length);
-      await target.file.close();
     });
 
     it('answers synchronously once its data is loaded', async() => {
@@ -142,7 +139,6 @@ describe('SortedIndex', () => {
       const ranges = await target.ranges(keys);
       expect(target.tryRanges(keys, new Map())).toEqual(ranges);
       await expect(target.isSorted(0, 3)).resolves.toBe(true);
-      await target.file.close();
     });
 
     it('reports data it needs again after the cache dropped it', async() => {
@@ -153,14 +149,12 @@ describe('SortedIndex', () => {
       cache.clear();
       // The row groups are known to be sorted, so the lookup itself is what needs the data.
       expect(target.tryRanges(keys, new Map())).toBeInstanceOf(MissingChunk);
-      await target.file.close();
     });
 
     it('keeps the data it loaded for one lookup even if the cache cannot hold it', async() => {
       const file = await ParquetFile.open(sortedPath);
       const target = new SortedIndex(file, [ 's', 'p', 'o' ], new ChunkCache<IColumnChunkData>(1));
       await expect(withChunks(loaded => target.tryRanges([ exact('<urn:b>') ], loaded))).resolves.not.toHaveLength(0);
-      await file.close();
     });
   });
 
@@ -169,7 +163,6 @@ describe('SortedIndex', () => {
       const target = await index(shuffledPath);
       expect((await lookup(target, keys)).sort())
         .toEqual((await reference(shuffledPath, [ 's', 'p', 'o' ], keys)).sort());
-      await target.file.close();
     });
 
     it('marks its row groups unsorted', async() => {
@@ -177,7 +170,6 @@ describe('SortedIndex', () => {
       const sorted = await Promise.all(target.file.meta.rowGroups.map((_group, group) => target.isSorted(group, 3)));
       expect(sorted).toContain(false);
       expect((await target.ranges([ exact('<urn:a>') ])).some(range => !range.exact)).toBe(true);
-      await target.file.close();
     });
   });
 
@@ -193,7 +185,6 @@ describe('SortedIndex', () => {
     await expect(target.isSorted(0, 1)).resolves.toBe(false);
     const keys = [ exact('<urn:a>'), exact('<urn:p1>') ];
     expect((await lookup(target, keys)).sort()).toEqual((await reference(path, [ 's', 'p', 'o' ], keys)).sort());
-    await target.file.close();
   });
 
   it('treats a row group with nulls as unsorted', async() => {
@@ -207,11 +198,9 @@ describe('SortedIndex', () => {
     for (const file of [ path, `${path}.first` ]) {
       const target = await index(file);
       await expect(target.isSorted(0, 1)).resolves.toBe(false);
-      await target.file.close();
     }
     const target = await index(path, [ 's', 'p', 'o' ]);
     await expect(target.isSorted(0, 2)).resolves.toBe(false);
-    await target.file.close();
   });
 
   it('reports its row groups', async() => {
@@ -219,6 +208,5 @@ describe('SortedIndex', () => {
     expect(target.groupSize(0)).toBe(2048);
     expect(target.firstRow(1)).toBe(2048);
     expect(target.allRows()).toHaveLength(target.file.meta.rowGroups.length);
-    await target.file.close();
   });
 });

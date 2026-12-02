@@ -1,3 +1,4 @@
+import * as fsPromises from 'node:fs/promises';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -92,7 +93,6 @@ describe('ParquetFile', () => {
         }
       }
     }
-    await file.close();
     return rows;
   }
 
@@ -112,7 +112,6 @@ describe('ParquetFile', () => {
     const path = resolve(__dirname, '../fixtures/example.cottas');
     const file = await ParquetFile.open(path);
     expect(file.meta.columns).toEqual([ 's', 'p', 'o' ]);
-    await file.close();
     await expect(decoded(path)).resolves.toEqual(await expected(path));
   });
 
@@ -123,7 +122,31 @@ describe('ParquetFile', () => {
     expect(file.meta.numRows).toBe(fixtureRows().length);
     expect(file.meta.optional).toEqual(new Set<CottasColumn>([ 's', 'p', 'o', 'g' ]));
     expect(file.identity).toContain(path);
-    await file.close();
+  });
+
+  it('holds no file open between reads', async() => {
+    const path = await write('handles.parquet', '');
+    const opened: { close: jest.Mock }[] = [];
+    const real = fsPromises.open;
+    const open = jest.spyOn(fsPromises, 'open').mockImplementation(async(...args) => {
+      const handle = await real(...args);
+      const close = jest.fn(handle.close.bind(handle));
+      opened.push({ close });
+      handle.close = close;
+      return handle;
+    });
+    const file = await ParquetFile.open(path);
+    await file.readColumnChunk(0, 's');
+    open.mockRestore();
+    expect(opened).toHaveLength(2);
+    expect(opened.every(handle => handle.close.mock.calls.length === 1)).toBe(true);
+  });
+
+  it('rejects reads from a file that changed since it was opened', async() => {
+    const path = await write('changing.parquet', '');
+    const file = await ParquetFile.open(path);
+    await writeFile(path, Buffer.concat([ await readFile(path), Buffer.from('PAR1') ]));
+    await expect(file.readColumnChunk(0, 's')).rejects.toThrow('changed since it was opened');
   });
 
   it('rejects a codec it cannot decompress, naming the feature', async() => {
@@ -152,7 +175,6 @@ describe('ParquetFile', () => {
     const bytes = await readFile(path);
     const file = await ParquetFile.open(path);
     const chunk = file.meta.rowGroups[0].columns.o!;
-    await file.close();
 
     // Shift everything after the chunk's start one byte later; the footer still points at the old offsets.
     const shifted = join(directory, 'shifted.parquet');
@@ -163,12 +185,10 @@ describe('ParquetFile', () => {
     ]));
     const corrupt = await ParquetFile.open(shifted);
     await expect(corrupt.readColumnChunk(0, 'o')).rejects.toThrow(`Unable to decode column 'o' of row group 0`);
-    await corrupt.close();
 
     const short = await ParquetFile.open(path);
     // Pretend the chunk extends to the end of the file and beyond.
     short.meta.rowGroups[0].columns.o!.length = bytes.length;
     await expect(short.readColumnChunk(0, 'o')).rejects.toThrow('file ends before the data its footer describes');
-    await short.close();
   });
 });

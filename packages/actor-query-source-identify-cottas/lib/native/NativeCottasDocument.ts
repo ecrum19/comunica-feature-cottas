@@ -74,7 +74,6 @@ export class NativeCottasDocument implements CottasDocument {
   public readonly hasGraphColumn: boolean;
 
   private readonly cottasPath: string;
-  private readonly files: ParquetFile[];
   private readonly dataFactory: ComunicaDataFactory;
   private readonly matcher: PatternMatcher;
   private readonly terms: TermCache;
@@ -88,7 +87,6 @@ export class NativeCottasDocument implements CottasDocument {
     dataFactory: ComunicaDataFactory,
   ) {
     this.cottasPath = cottasPath;
-    this.files = files;
     this.dataFactory = dataFactory;
     this.hasGraphColumn = files[0].meta.columns.includes('g');
     const codec = new CottasTermCodec(dataFactory, cottasPath);
@@ -109,37 +107,32 @@ export class NativeCottasDocument implements CottasDocument {
     cache: ChunkCache<IColumnChunkData> = sharedChunkCache(),
   ): Promise<NativeCottasDocument> {
     const files = [ await ParquetFile.open(cottasPath) ];
-    try {
-      // The file name tells the order when the file does not; the primary file is assumed `spog`.
-      const named: CottasColumn[][] = [ INDEX_ORDERS[0].components ];
-      const columns = files[0].meta.columns;
-      // Sibling files holding the same data in another row order are optional; a source with only
-      // the primary file keeps working, scanning where it cannot search.
-      for (const order of INDEX_ORDERS.slice(1)) {
-        const sibling = siblingPath(cottasPath, order.name);
-        if (await isReadableFile(sibling)) {
-          const file = await ParquetFile.open(sibling);
-          files.push(file);
-          named.push(order.components);
-          if (file.meta.columns.join(',') !== columns.join(',')) {
-            throw new Error(`index '${sibling}' has columns ${file.meta.columns.join(', ')} but the primary file has ${
-              columns.join(', ')}`);
-          }
+    // The file name tells the order when the file does not; the primary file is assumed `spog`.
+    const named: CottasColumn[][] = [ INDEX_ORDERS[0].components ];
+    const columns = files[0].meta.columns;
+    // Sibling files holding the same data in another row order are optional; a source with only
+    // the primary file keeps working, scanning where it cannot search.
+    for (const order of INDEX_ORDERS.slice(1)) {
+      const sibling = siblingPath(cottasPath, order.name);
+      if (await isReadableFile(sibling)) {
+        const file = await ParquetFile.open(sibling);
+        files.push(file);
+        named.push(order.components);
+        if (file.meta.columns.join(',') !== columns.join(',')) {
+          throw new Error(`index '${sibling}' has columns ${file.meta.columns.join(', ')} but the primary file has ${
+            columns.join(', ')}`);
         }
       }
-      const indexes: IIndexChoice[] = [];
-      for (const [ position, file ] of files.entries()) {
-        const components = indexOrder(file, named[position]);
-        // Two files claiming one order are the same index; the first, the primary file, is used.
-        if (!indexes.some(index => index.components.join('') === components.join(''))) {
-          indexes.push({ components, index: new SortedIndex(file, components, cache) });
-        }
-      }
-      return new NativeCottasDocument(cottasPath, files, indexes, dataFactory);
-    } catch (error: unknown) {
-      await Promise.all(files.map(file => file.close()));
-      throw error;
     }
+    const indexes: IIndexChoice[] = [];
+    for (const [ position, file ] of files.entries()) {
+      const components = indexOrder(file, named[position]);
+      // Two files claiming one order are the same index; the first, the primary file, is used.
+      if (!indexes.some(index => index.components.join('') === components.join(''))) {
+        indexes.push({ components, index: new SortedIndex(file, components, cache) });
+      }
+    }
+    return new NativeCottasDocument(cottasPath, files, indexes, dataFactory);
   }
 
   public async countPattern(
@@ -348,7 +341,6 @@ export class NativeCottasDocument implements CottasDocument {
     for (const executor of this.executors) {
       executor.close();
     }
-    await Promise.all(this.files.map(file => file.close()));
   }
 
   private assertOpen(): void {
