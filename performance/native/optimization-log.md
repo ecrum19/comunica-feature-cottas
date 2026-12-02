@@ -2,14 +2,14 @@
 
 ## Status
 
-* **Phase:** 5 (benchmarks and tuning). Phases 0–4 are committed; the native backend is the default on
-  this branch.
-* **Last CI run:** 46837027490 (push, commit 5779559): all tests green on Node 22/24/26, Linux and
-  macOS; head-only performance numbers, since no pull request exists yet. Creating the pull request
-  through the API is refused (HTTP 403); the user was asked to create it from the session.
-* **In flight:** 2,000-case differential run on the optimizations below.
-* **Next:** commit and push the optimizations; rerun the federation suite (cold and warm); compare the
-  CI totals once a pull request run exists.
+* **Phase:** 5 and 6. Phases 0–4 are committed, the native backend is the default on this branch, and
+  DuckDB is an optional peer dependency (Phase 6, step 2).
+* **Gate B on WatDiv-10 (federation suite): passes** since attempt 11, cold and warm, on every layout; see
+  the table below. WatDiv-100 is not checked yet.
+* **CI:** test jobs green on Linux; macOS jobs intermittently find no runner. Creating the pull request
+  through the API is refused (HTTP 403), so CI measures the head only; DuckDB is compared locally.
+* **Next:** BSBM-10k preparation and local base-against-head runs of the CI benchmarks; WatDiv-100 peak
+  RSS; then further profiling of the slowest queries.
 
 ## Gate A (Phase 3)
 
@@ -93,6 +93,22 @@ template × layout digests agree between DuckDB and native, cold and warm.
 Native is 4.7× faster warm on one file, but slower cold, and slower on `pred2` warm. Cold, a query
 decodes whole column chunks of 122,880 rows and made a string of every value; `pred2` sends one filter
 join whose pattern native evaluated unconstrained (deviation 7), 3.75 s against 0.37 s for F4.
+
+## Federation after attempt 11 (commit 5e791e1)
+
+Same suite and machine as the baseline, both backends in one session. All 100 template × layout digests
+agree. No template is slower than `1.25 × DuckDB + 20 ms` warm.
+
+| Layout | DuckDB cold | native cold | DuckDB warm | native warm |
+| --- | ---: | ---: | ---: | ---: |
+| single | 4.68 s | 3.83 s | 2.50 s | 0.25 s |
+| pred2 | 5.10 s | 4.20 s | 2.40 s | 0.50 s |
+| subj2 | 9.63 s | 5.79 s | 5.00 s | 1.35 s |
+| subj4 | 10.83 s | 7.32 s | 6.39 s | 2.18 s |
+| subj2+nt | 61.17 s | 56.19 s | 4.04 s | 1.45 s |
+
+`subj2+nt` is dominated by Comunica loading the N-Triples part into its own store, about 2.5 s per query
+with either backend, which varies by ±10% between runs.
 
 ## Attempts
 

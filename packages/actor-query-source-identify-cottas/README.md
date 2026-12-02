@@ -50,8 +50,9 @@ both backends return the same solutions.
 
 ### `duckdb`
 
-Every operation is translated into SQL over `read_parquet` for an in-process DuckDB, which must be
-installed. DuckDB applies bound constants, graph constraints, and repeated-variable equality before returning a page. `file_row_number` makes offset paging deterministic, pages grow from `maxBufferSize` up to `pageSize`, and a separate filtered `COUNT(*)` provides exact metadata. All open sources share one in-memory DuckDB instance, so a query over several files does not run one thread pool per file. Each source owns a connection, operations on that connection are serialized, and disposal/invalidation closes it idempotently; the instance closes with the last source.
+Every operation is translated into SQL over `read_parquet` for an in-process DuckDB. DuckDB is an
+optional peer dependency, not installed with this package: install `@duckdb/node-api` next to it to
+use this backend. DuckDB applies bound constants, graph constraints, and repeated-variable equality before returning a page. `file_row_number` makes offset paging deterministic, pages grow from `maxBufferSize` up to `pageSize`, and a separate filtered `COUNT(*)` provides exact metadata. All open sources share one in-memory DuckDB instance, so a query over several files does not run one thread pool per file. Each source owns a connection, operations on that connection are serialized, and disposal/invalidation closes it idempotently; the instance closes with the last source.
 
 ## Configuration
 

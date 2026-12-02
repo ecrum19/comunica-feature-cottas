@@ -165,7 +165,24 @@ export async function openCottasDocument(
       throw new Error(`Unable to open COTTAS file '${cottasPath}': ${errorMessage(error)}`);
     }
   }
-  // DuckDB is loaded only when asked for: its native module takes most of a second to load.
-  const { openDuckDBCottasDocument } = await import('./DuckDBCottasDocument');
+  const { openDuckDBCottasDocument } = await loadDuckDBBackend();
   return openDuckDBCottasDocument(cottasPath, dataFactory);
+}
+
+/**
+ * Load the DuckDB backend, which is loaded only when asked for: its native module takes most of a
+ * second to load. `@duckdb/node-api` is an optional peer dependency, so that installing this package
+ * does not download a native binary nobody uses by default.
+ */
+async function loadDuckDBBackend(): Promise<typeof import('./DuckDBCottasDocument')> {
+  try {
+    return await import('./DuckDBCottasDocument');
+  } catch (error: unknown) {
+    if ((<NodeJS.ErrnoException> error).code === 'MODULE_NOT_FOUND' &&
+      errorMessage(error).includes('@duckdb/node-api')) {
+      throw new Error(`The 'duckdb' COTTAS backend needs the package @duckdb/node-api, which is not installed. ` +
+        `Install it next to Comunica, or use the 'native' backend.`);
+    }
+    throw error;
+  }
 }
