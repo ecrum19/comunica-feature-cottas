@@ -83,8 +83,10 @@ export class BoundRowGroup {
    */
   public rowsOf(solution: SlotValue[]): number[] {
     const values: string[] = [];
-    for (const [ index, slot ] of this.slots.entries()) {
-      const value = <string> solution[slot];
+    // An indexed loop: this runs for every solution of a bound or filter join.
+    const count = this.slots.length;
+    for (let index = 0; index < count; index++) {
+      const value = <string> solution[this.slots[index]];
       values.push(this.languages[index] ? value.toLowerCase() : value);
     }
     const spellings = this.spellings.get(spellingKey(values));

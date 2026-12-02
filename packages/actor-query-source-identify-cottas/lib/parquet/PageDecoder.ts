@@ -227,18 +227,31 @@ function appendValues(
   const distinctStarts = new Int32Array(starts.length);
   const distinctEnds = new Int32Array(starts.length);
   let distinct = 0;
-  let previous = -1;
-  for (const [ index, id ] of pageIds.entries()) {
+  let previousStart = 0;
+  let previousEnd = -1;
+  // An indexed loop: iterating a typed array with for...of is ten times slower on this hot path.
+  const count = pageIds.length;
+  for (let index = 0; index < count; index++) {
+    const id = pageIds[index];
     if (id < 0) {
       ids[row + index] = -1;
       continue;
     }
-    if (previous < 0 || !rangesEqual(bytes, starts[previous], ends[previous], starts[id], ends[id])) {
-      distinctStarts[distinct] = starts[id];
-      distinctEnds[distinct] = ends[id];
-      distinct++;
+    const start = starts[id];
+    const end = ends[id];
+    // Equal lengths are rare between different values, and values sharing a long prefix, such as
+    // IRIs, differ near their end, so the comparison starts there.
+    let equal = end - start === previousEnd - previousStart;
+    for (let left = end - 1, right = previousEnd - 1; equal && left >= start; left--, right--) {
+      equal = bytes[left] === bytes[right];
     }
-    previous = id;
+    if (!equal) {
+      distinctStarts[distinct] = start;
+      distinctEnds[distinct] = end;
+      distinct++;
+      previousStart = start;
+      previousEnd = end;
+    }
     ids[row + index] = first + distinct - 1;
   }
   return { bytes, starts: distinctStarts.subarray(0, distinct), ends: distinctEnds.subarray(0, distinct) };
@@ -273,18 +286,4 @@ function concatenateValues(parts: IByteValues[]): IByteValues {
     }
   }
   return { bytes, starts, ends };
-}
-
-/** Whether two byte ranges of one buffer are equal; faster than `Buffer.compare` for short values. */
-function rangesEqual(bytes: Buffer, start: number, end: number, otherStart: number, otherEnd: number): boolean {
-  if (end - start !== otherEnd - otherStart) {
-    return false;
-  }
-  // Values that share a long prefix, such as IRIs, differ near their end, so compare from there.
-  for (let left = end - 1, right = otherEnd - 1; left >= start; left--, right--) {
-    if (bytes[left] !== bytes[right]) {
-      return false;
-    }
-  }
-  return true;
 }

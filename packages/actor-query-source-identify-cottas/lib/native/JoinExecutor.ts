@@ -136,8 +136,10 @@ export class JoinExecutor {
         } else if (rows) {
           for (const values of rows) {
             const solution = [ ...input ];
-            for (const [ index, { slot }] of prepared.outputs.entries()) {
-              solution[slot] = values[index];
+            // An indexed loop: this runs for every row a hash table returns.
+            const outputs = prepared.outputs.length;
+            for (let index = 0; index < outputs; index++) {
+              solution[prepared.outputs[index].slot] = values[index];
             }
             output.push(solution);
           }

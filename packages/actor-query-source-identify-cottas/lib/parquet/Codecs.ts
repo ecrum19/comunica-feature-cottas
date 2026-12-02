@@ -2,6 +2,9 @@
 import { brotliDecompressSync, gunzipSync, zstdDecompressSync } from 'node:zlib';
 import { ParquetCodec } from './ParquetMetadata';
 
+/** The smallest output chunk `node:zlib` accepts. */
+const MIN_CHUNK_SIZE = 64;
+
 /**
  * Decompress one page body.
  *
@@ -12,19 +15,22 @@ import { ParquetCodec } from './ParquetMetadata';
  * Codecs outside this set are rejected when the file is opened; see {@link parseParquetMetadata}.
  */
 export function decompress(codec: ParquetCodec, input: Buffer, uncompressedSize: number): Buffer {
+  // With an output chunk as large as the page, zlib writes into one buffer instead of concatenating
+  // many small ones, which copied every decompressed byte once more.
+  const options = { chunkSize: Math.max(MIN_CHUNK_SIZE, uncompressedSize) };
   let output: Buffer;
   switch (codec) {
     case ParquetCodec.UNCOMPRESSED:
       output = input;
       break;
     case ParquetCodec.ZSTD:
-      output = zstdDecompressSync(input);
+      output = zstdDecompressSync(input, options);
       break;
     case ParquetCodec.GZIP:
-      output = gunzipSync(input);
+      output = gunzipSync(input, options);
       break;
     case ParquetCodec.BROTLI:
-      output = brotliDecompressSync(input);
+      output = brotliDecompressSync(input, options);
       break;
     case ParquetCodec.SNAPPY:
       output = snappyDecompress(input);

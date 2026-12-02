@@ -33,7 +33,10 @@ export class TermCache {
   public terms(values: string[]): RDF.Term[] {
     const terms: RDF.Term[] = Array.from({ length: values.length });
     const missing: number[] = [];
-    for (const [ index, value ] of values.entries()) {
+    // An indexed loop: this runs for every value of every solution returned.
+    const count = values.length;
+    for (let index = 0; index < count; index++) {
+      const value = values[index];
       const term = this.get(value);
       if (term) {
         terms[index] = term;
