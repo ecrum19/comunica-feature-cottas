@@ -4,7 +4,7 @@ import { errorMessage } from './CottasTerms';
 import { validateLocalPath } from './CottasUtil';
 import type { ChunkCache } from './native/ChunkCache';
 import { NativeCottasDocument } from './native/NativeCottasDocument';
-import type { IColumnChunkData } from './parquet/PageDecoder';
+import type { ColumnChunk } from './parquet/ColumnChunk';
 
 /** Cardinality information returned by a COTTAS pattern scan. */
 export interface ICottasCountResult {
@@ -84,6 +84,20 @@ export interface CottasDocument {
     options: ICottasGraphOptions & { offset: number; limit: number },
   ) => Promise<ICottasBindingsResult>;
 
+  /**
+   * Look up a pattern's solutions without waiting, if the document can answer it that way: undefined
+   * when that would mean reading the file, or producing more solutions than is reasonable at once.
+   * Engines use this for index nested-loop joins, falling back to `searchBindings`.
+   */
+  searchBindingsSynchronous?: (
+    bindingsFactory: RDF.BindingsFactory,
+    subject: RDF.Term,
+    predicate: RDF.Term,
+    object: RDF.Term,
+    graph: RDF.Term,
+    options: ICottasGraphOptions,
+  ) => RDF.Bindings[] | undefined;
+
   countJoin: (
     patterns: ICottasJoinPattern[],
     options?: ICottasGraphOptions,
@@ -130,7 +144,7 @@ export interface ICottasDocumentOptions {
    */
   backend?: CottasBackend;
   /** The cache of decoded column chunks the native backend shares across documents. */
-  cache?: ChunkCache<IColumnChunkData>;
+  cache?: ChunkCache<ColumnChunk>;
 }
 
 /** The backend used when none is given. */

@@ -2,10 +2,13 @@
 interface ICacheEntry<T> {
   value: T;
   size: number;
+  /** Whether the value was used since eviction last passed it; see {@link ChunkCache.evict}. */
+  used?: boolean;
 }
 
 /**
- * A least-recently-used cache of decoded file data, bounded by an estimate of its size in bytes.
+ * A cache of decoded file data, bounded by an estimate of its size in bytes, that evicts what was not
+ * used recently.
  *
  * Decoding a column chunk costs milliseconds, while looking a value up in a decoded one costs
  * microseconds, and bind joins look into the same few chunks thousands of times. Entries are kept
@@ -14,6 +17,11 @@ interface ICacheEntry<T> {
  *
  * Concurrent loads of the same key share one promise. An entry may grow after it is added, as data
  * derived from it is cached alongside it; growing evicts other entries to stay within the budget.
+ *
+ * Eviction gives entries a second chance rather than keeping a strict least-recently-used order: a
+ * hit only marks its entry as used, and eviction moves a marked entry to the back once instead of
+ * evicting it. Joins hit the cache for every lookup, and reordering a map on every hit cost more than
+ * the lookups themselves.
  */
 export class ChunkCache<T> {
   private readonly entries = new Map<string, ICacheEntry<T>>();
@@ -42,13 +50,11 @@ export class ChunkCache<T> {
     this.evict();
   }
 
-  /** Return a cached value, marking it as the most recently used. */
+  /** Return a cached value, marking it as used. */
   public get(key: string): T | undefined {
     const entry = this.entries.get(key);
     if (entry) {
-      // Map iterates in insertion order, so re-inserting moves the key to the most recent end.
-      this.entries.delete(key);
-      this.entries.set(key, entry);
+      entry.used = true;
       return entry.value;
     }
   }
@@ -109,14 +115,27 @@ export class ChunkCache<T> {
     }
   }
 
-  /** Evict least recently used entries until the cache fits its budget, sparing `keep`. */
+  /**
+   * Evict entries until the cache fits its budget, sparing `keep`.
+   *
+   * Entries are visited oldest first, as a map iterates in insertion order. One used since it was last
+   * visited is moved to the back, unmarked, and so outlives the others until it goes unused for a
+   * whole round. Two rounds visit every entry unmarked at least once, so eviction ends.
+   */
   private evict(keep?: string): void {
+    let remaining = 2 * this.entries.size;
     for (const [ key, entry ] of this.entries) {
-      if (this.size <= this.budget) {
+      if (this.size <= this.budget || remaining-- === 0) {
         return;
       }
-      if (key !== keep) {
-        this.entries.delete(key);
+      if (key === keep) {
+        continue;
+      }
+      this.entries.delete(key);
+      if (entry.used) {
+        entry.used = false;
+        this.entries.set(key, entry);
+      } else {
         this.size -= entry.size;
       }
     }

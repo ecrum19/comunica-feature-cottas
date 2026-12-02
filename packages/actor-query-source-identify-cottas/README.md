@@ -28,14 +28,21 @@ when the file is opened, with `unsupported Parquet feature <name>`. Opening a fi
   else from its name. Each row group is checked to be sorted the first time a search relies on it, and
   one that is not is scanned instead, so a mislabelled file is slower, never wrong. Values compare in
   Unicode code point order, which is the UTF-8 byte order the files are sorted in.
-* **Decoded data cache.** Decoded column chunks are kept across queries in one least-recently-used
-  cache shared by all files, bounded by `cacheSize`. Every term is parsed once per document.
+* **Decoded data cache.** Decoded column chunks are kept across queries in one cache shared by all
+  files, bounded by `cacheSize`. Values stay UTF-8 bytes until a string of one is needed. The leading
+  column of a sorted row group is indexed by value on first use, so a lookup is a hash lookup. Every
+  term is parsed once per document, simple ones without the N3 parser.
 * **Joins.** A basic graph pattern is ordered greedily, starting with the pattern that matches the
   fewest rows and continuing with the pattern whose best index has the longest bound prefix, and
   evaluated as a pipelined index nested-loop join: every binding becomes a binary search. A pattern
   that no index can look up by its bound variables is scanned once into a hash table. A join counts
   exactly up to 50,000 intermediate results and estimates beyond that, extrapolating from the share of
   its first pattern it processed. Long joins give the event loop a turn every 10 ms.
+* **Pushed bindings.** A block of bindings is grouped as the DuckDB backend groups its `VALUES`, by
+  the variables a binding binds and how they compare; each group is evaluated once, with every term
+  of its bindings as a key of the lookups, and each solution is mapped back to its bindings.
+* **Synchronous lookups.** Patterns whose data is cached are also answered without waiting
+  (`queryBindingsSynchronous`), which Comunica's index nested-loop join uses.
 
 Joins compare the strings stored in the file, exactly as the DuckDB backend compares columns in SQL, so
 both backends return the same solutions.
@@ -73,6 +80,7 @@ installed. DuckDB applies bound constants, graph constraints, and repeated-varia
 * `requestTime`: The time one query against a COTTAS file takes in milliseconds, however few rows it returns, defaults to `10`. It is reported as the `requestTime` of every pattern, so that join planning charges a bind join for each query it would send rather than treating a lookup as free.
 * `backend`: How COTTAS files are read, `native` or `duckdb`, defaults to `native`. See [Backends](#backends).
 * `cacheSize`: The memory in megabytes that the native backend may use to cache decoded data, shared by all COTTAS files and kept across queries, defaults to `512`.
+* `joinPushDown`: Whether a basic graph pattern is pushed down to a COTTAS file whole and joined there, defaults to `true`. Otherwise the engine plans and executes every join itself, over single patterns, which measured about three times slower on WatDiv.
 
 ### Join push-down
 

@@ -3,7 +3,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { open } from 'node:fs/promises';
 
 /* eslint-enable import/no-nodejs-modules */
-import type { IColumnChunkData } from './PageDecoder';
+import type { ColumnChunk } from './ColumnChunk';
 import { decodeColumnChunk } from './PageDecoder';
 import type { CottasColumn, IParquetFileMeta } from './ParquetMetadata';
 import { parseParquetMetadata, UnsupportedParquetFeatureError } from './ParquetMetadata';
@@ -73,7 +73,7 @@ export class ParquetFile {
   }
 
   /** Read and decode one column of one row group. */
-  public async readColumnChunk(rowGroup: number, column: CottasColumn): Promise<IColumnChunkData> {
+  public async readColumnChunk(rowGroup: number, column: CottasColumn): Promise<ColumnChunk> {
     const group = this.meta.rowGroups[rowGroup];
     const chunk = group.columns[column]!;
     const handle = await open(this.path, 'r');

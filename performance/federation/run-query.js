@@ -11,7 +11,8 @@
 // By default the query runs once, so its time includes loading the engine's backend and opening the
 // files (cold). With WARM=1 it runs once to warm up and then WARM_RUNS times (default 5) in the same
 // process, reporting the median, which shows the steady state of a long-running endpoint. Set
-// COTTAS_BACKEND to choose the backend the engine opens its documents with.
+// COTTAS_BACKEND to choose the backend the engine opens its documents with, and
+// COTTAS_JOIN_PUSH_DOWN=0 to have the engine join single patterns itself.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,6 +35,14 @@ documentModule.openCottasDocument = async(path, dataFactory, options) => {
   return document;
 };
 
+if (process.env.COTTAS_JOIN_PUSH_DOWN === '0') {
+  const { ActorQuerySourceIdentifyCottas } = require(path.join(checkout, 'packages/actor-query-source-identify-cottas/lib/index.js'));
+  const run = ActorQuerySourceIdentifyCottas.prototype.run;
+  ActorQuerySourceIdentifyCottas.prototype.run = function(...args) {
+    this.joinPushDown = false;
+    return run.apply(this, args);
+  };
+}
 const { QueryEngine } = require(path.join(checkout, 'engines/query-sparql-cottas/lib/index.js'));
 const query = fs.readFileSync(queryFile, 'utf8').split(/\n\s*\n/u).map(text => text.trim()).filter(Boolean)[Number(instance)];
 const sources = sourceList.split(',').map(value => value.endsWith('.nt') ?

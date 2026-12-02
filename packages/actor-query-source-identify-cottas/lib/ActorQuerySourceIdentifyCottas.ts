@@ -31,6 +31,7 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
   public readonly requestTime: number;
   public readonly backend: CottasBackend;
   public readonly cacheSize: number;
+  public readonly joinPushDown: boolean;
 
   public constructor(args: IActorQuerySourceIdentifyCottasArgs) {
     super(args);
@@ -41,6 +42,7 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
     this.requestTime = args.requestTime;
     this.backend = args.backend;
     this.cacheSize = args.cacheSize;
+    this.joinPushDown = args.joinPushDown;
     this.httpInvalidator.addInvalidateListener(
       ({ url }: IActionHttpInvalidate) => {
         // eslint-disable-next-line ts/no-floating-promises
@@ -71,6 +73,7 @@ export class ActorQuerySourceIdentifyCottas extends ActorQuerySourceIdentify {
       this.maxBufferSize,
       this.pageSize,
       this.requestTime,
+      this.joinPushDown,
     );
     this.createdSources.push(new WeakRef(source));
 
@@ -149,4 +152,10 @@ export interface IActorQuerySourceIdentifyCottasArgs extends IActorQuerySourceId
    * @default {512}
    */
   cacheSize: number;
+  /**
+   * Whether a basic graph pattern is pushed down to a COTTAS file whole, and joined there. Otherwise
+   * the engine plans and executes all joins, and sends only single patterns to the file.
+   * @default {true}
+   */
+  joinPushDown: boolean;
 }

@@ -1,4 +1,5 @@
 import { decompress } from './Codecs';
+import { ColumnChunk } from './ColumnChunk';
 import type { IByteCursor, IByteValues } from './Encodings';
 import {
   decodeDeltaByteArrays,
@@ -20,34 +21,26 @@ enum PageType {
 }
 
 /**
- * One column chunk, decoded: its values and, per row, which value it holds.
- *
- * `values` is the chunk's dictionary, with the values of any non-dictionary pages appended. A writer
- * falls back to such pages when the dictionary grows too large, so a chunk may mix both kinds. A
- * value repeated on consecutive rows of a non-dictionary page is stored once, which in a sorted
- * column removes nearly every duplicate at the cost of one byte comparison per row.
- */
-export interface IColumnChunkData {
-  values: string[];
-  /** For each row, the index of its value in `values`, or -1 for null. */
-  ids: Int32Array;
-}
-
-/**
  * Decode all pages of one column chunk.
  *
  * `bytes` holds the chunk exactly, from its first page header to the end of its last page.
  * `optional` says whether the column carries definition levels, `rows` how many rows it must hold.
+ *
+ * The chunk's values are its dictionary, with the values of any non-dictionary pages appended: a
+ * writer falls back to such pages when the dictionary grows too large, so a chunk may mix both kinds.
+ * A value repeated on consecutive rows of a non-dictionary page is kept once, which in a sorted column
+ * removes nearly every duplicate at the cost of one byte comparison per row.
  */
 export function decodeColumnChunk(
   bytes: Buffer,
   codec: ParquetCodec,
   optional: boolean,
   rows: number,
-): IColumnChunkData {
+): ColumnChunk {
   const ids = new Int32Array(rows);
-  const values: string[] = [];
+  const parts: IByteValues[] = [];
   let dictionarySize: number | undefined;
+  let valueCount = 0;
   let row = 0;
   let position = 0;
   while (position < bytes.length) {
@@ -71,14 +64,11 @@ export function decodeColumnChunk(
           throw new UnsupportedParquetFeatureError(`dictionary encoding ${ParquetEncoding[encoding] ?? encoding}`);
         }
         dictionarySize = <number> dictionary[1];
-        const dictionaryValues = decodePlainByteArrays(
+        parts.push(decodePlainByteArrays(
           { buffer: decompress(codec, body, uncompressedSize), position: 0 },
           dictionarySize,
-        );
-        const { bytes: dictionaryBytes, starts, ends } = dictionaryValues;
-        for (let index = 0; index < dictionarySize; index++) {
-          values.push(dictionaryBytes.toString('utf8', starts[index], ends[index]));
-        }
+        ));
+        valueCount = dictionarySize;
         break;
       }
       case PageType.DATA_PAGE:
@@ -88,7 +78,9 @@ export function decodeColumnChunk(
           throw new Error(`column chunk holds more than its ${rows} rows`);
         }
         if (page.values) {
-          appendValues(page.ids, page.values, values, ids, row);
+          const distinct = appendValues(page.ids, page.values, valueCount, ids, row);
+          parts.push(distinct);
+          valueCount += distinct.starts.length;
         } else {
           ids.set(page.ids, row);
         }
@@ -102,7 +94,8 @@ export function decodeColumnChunk(
   if (row !== rows) {
     throw new Error(`column chunk holds ${row} rows instead of ${rows}`);
   }
-  return { values, ids };
+  const values = concatenateValues(parts);
+  return new ColumnChunk(values.bytes, values.starts, values.ends, ids);
 }
 
 /** The rows of one data page: row ids within the page, and the page's own values if it has any. */
@@ -218,18 +211,22 @@ function decodeDataPage(
 }
 
 /**
- * Append the values of a non-dictionary page to `values`, and write its rows' ids from `row` on.
+ * Number the values of a non-dictionary page after the `first` values already in the chunk, write its
+ * rows' ids from `row` on, and return its distinct values.
  *
- * A value equal to the one before it reuses its id, so each run of equal values becomes one string.
+ * A value equal to the one before it reuses its id, so each run of equal values is kept once.
  */
 function appendValues(
   pageIds: Int32Array,
   pageValues: IByteValues,
-  values: string[],
+  first: number,
   ids: Int32Array,
   row: number,
-): void {
+): IByteValues {
   const { bytes, starts, ends } = pageValues;
+  const distinctStarts = new Int32Array(starts.length);
+  const distinctEnds = new Int32Array(starts.length);
+  let distinct = 0;
   let previous = -1;
   for (const [ index, id ] of pageIds.entries()) {
     if (id < 0) {
@@ -237,11 +234,45 @@ function appendValues(
       continue;
     }
     if (previous < 0 || !rangesEqual(bytes, starts[previous], ends[previous], starts[id], ends[id])) {
-      values.push(bytes.toString('utf8', starts[id], ends[id]));
+      distinctStarts[distinct] = starts[id];
+      distinctEnds[distinct] = ends[id];
+      distinct++;
     }
     previous = id;
-    ids[row + index] = values.length - 1;
+    ids[row + index] = first + distinct - 1;
   }
+  return { bytes, starts: distinctStarts.subarray(0, distinct), ends: distinctEnds.subarray(0, distinct) };
+}
+
+/**
+ * Join the values of several pages into one set of ranges over one buffer. A chunk usually has one
+ * source of values, its dictionary or its only data page, whose buffer is then kept as it is.
+ */
+function concatenateValues(parts: IByteValues[]): IByteValues {
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  let size = 0;
+  let count = 0;
+  for (const part of parts) {
+    count += part.starts.length;
+    for (let index = 0; index < part.starts.length; index++) {
+      size += part.ends[index] - part.starts[index];
+    }
+  }
+  const bytes = Buffer.allocUnsafe(size);
+  const starts = new Int32Array(count);
+  const ends = new Int32Array(count);
+  let position = 0;
+  let value = 0;
+  for (const part of parts) {
+    for (let index = 0; index < part.starts.length; index++) {
+      starts[value] = position;
+      position += part.bytes.copy(bytes, position, part.starts[index], part.ends[index]);
+      ends[value++] = position;
+    }
+  }
+  return { bytes, starts, ends };
 }
 
 /** Whether two byte ranges of one buffer are equal; faster than `Buffer.compare` for short values. */

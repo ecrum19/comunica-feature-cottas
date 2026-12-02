@@ -12,7 +12,7 @@ import { JoinExecutor } from '../../lib/native/JoinExecutor';
 import { planJoin } from '../../lib/native/JoinPlanner';
 import type { NativeCottasDocument } from '../../lib/native/NativeCottasDocument';
 import { PatternMatcher } from '../../lib/native/PatternMatcher';
-import type { IColumnChunkData } from '../../lib/parquet/PageDecoder';
+import type { ColumnChunk } from '../../lib/parquet/ColumnChunk';
 
 const DF = new DataFactory<RDF.BaseQuad>();
 const BF = new BindingsFactory(DF);
@@ -41,6 +41,8 @@ describe('JoinExecutor', () => {
   /** The same data in random order. */
   let shuffledPath: string;
   let languagesPath: string;
+  /** One subject with two spellings of one literal. */
+  let spellingsPath: string;
   let quadsPath: string;
   let nullsPath: string;
 
@@ -61,9 +63,13 @@ describe('JoinExecutor', () => {
     await connection.run(`SELECT setseed(0.25)`);
     await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}') ORDER BY random())
       TO '${shuffledPath}' (FORMAT PARQUET)`);
+    spellingsPath = join(directory, 'spellings.cottas');
+    await connection.run(`COPY (SELECT * FROM (VALUES ('<urn:x>', '<urn:p>', '"plain"'),
+      ('<urn:x>', '<urn:p>', '"plain"^^<http://www.w3.org/2001/XMLSchema#string>')) t(s, p, o))
+      TO '${spellingsPath}' (FORMAT PARQUET)`);
     languagesPath = join(directory, 'languages.cottas');
     await connection.run(`COPY (SELECT * FROM (VALUES ('<urn:a>', '<urn:p>', '"hi"@EN'), ('<urn:b>', '<urn:p>', '"hi"@fr'),
-      ('<urn:c>', '<urn:p>', '"ho"@en')) t(s, p, o)) TO '${languagesPath}' (FORMAT PARQUET)`);
+      ('<urn:c>', '<urn:p>', '"ho"@en'), ('<urn:d>', '<urn:p>', '"HI"@en')) t(s, p, o)) TO '${languagesPath}' (FORMAT PARQUET)`);
     indexedPath = join(directory, 'indexed.cottas');
     await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}')) TO '${indexedPath}' (FORMAT PARQUET)`);
     await connection.run(`COPY (SELECT * FROM read_parquet('${starPath}') ORDER BY o, s, p)
@@ -83,7 +89,7 @@ describe('JoinExecutor', () => {
     await rm(directory, { recursive: true });
   });
 
-  async function open(path: string, cache = new ChunkCache<IColumnChunkData>(64 * 1024 * 1024)):
+  async function open(path: string, cache = new ChunkCache<ColumnChunk>(64 * 1024 * 1024)):
   Promise<NativeCottasDocument> {
     return <NativeCottasDocument> await openCottasDocument(path, DF, { backend: 'native', cache });
   }
@@ -152,7 +158,17 @@ describe('JoinExecutor', () => {
       patternOf(iri('urn:person2'), iri('urn:knows'), v('f')),
     ];
     await expect(drain(await document.openJoin(BF, product))).resolves.toHaveLength(3);
+    // A synchronous lookup scans no row group this large.
+    await document.searchBindings(BF, iri('urn:person1'), v('p'), v('o'), undefined, { offset: 0, limit: 10 });
+    expect(document.searchBindingsSynchronous(BF, iri('urn:person1'), v('p'), v('o'), DF.defaultGraph(), {}))
+      .toBeUndefined();
     await document.close();
+    // It filters the rows of a small one it could not search.
+    const unsorted = await open(nullsPath);
+    await unsorted.searchBindings(BF, iri('urn:a'), v('p'), v('o'), undefined, { offset: 0, limit: 10 });
+    expect(unsorted.searchBindingsSynchronous(BF, iri('urn:a'), v('p'), v('o'), DF.defaultGraph(), {}))
+      .toHaveLength(1);
+    await unsorted.close();
   });
 
   it('matches a bound graph only against named graphs', async() => {
@@ -180,6 +196,13 @@ describe('JoinExecutor', () => {
       new Map<string, RDF.Term>([[ 's', iri('urn:b') ], [ 'o', DF.literal('hi', 'en') ]]),
     ]));
     expect(solutions.map(bindings => bindings.get(v('s'))!.value)).toEqual([ 'urn:a' ]);
+    // The tag is compared case-insensitively, the lexical form exactly, also between rows of a group.
+    const bound = await drain(await document.openBoundJoin(BF, [ patternOf(v('s'), iri('urn:p'), v('o')) ], [
+      new Map<string, RDF.Term>([[ 'o', DF.literal('hi', 'en') ]]),
+      new Map<string, RDF.Term>([[ 'o', DF.literal('HI', 'en') ]]),
+    ]));
+    expect(bound.map(({ row, bindings }) => `${row} ${bindings.get(v('s'))!.value}`).sort())
+      .toEqual([ '0 urn:a', '1 urn:d' ]);
     await document.close();
   });
 
@@ -195,6 +218,42 @@ describe('JoinExecutor', () => {
     expect(expected.length).toBeGreaterThan(300);
     await expect(drain(await document.openJoin(BF, patterns))).resolves.toHaveLength(expected.length);
     await reference.close();
+    await document.close();
+  });
+
+  it('looks patterns up synchronously once their data is loaded, and only small ones', async() => {
+    const document = await open(starPath);
+    const subject = (): RDF.Term[] => [ iri('urn:person1'), v('p'), v('o'), DF.defaultGraph() ];
+    const lookUp = (terms: RDF.Term[], options = {}): RDF.Bindings[] | undefined =>
+      document.searchBindingsSynchronous(BF, terms[0], terms[1], terms[2], terms[3], options);
+    expect(lookUp(subject())).toBeUndefined();
+    // Counting loads the subjects the lookup searches, but not the columns it reads.
+    await document.countPattern(iri('urn:person1'), v('p'), v('o'));
+    expect(lookUp(subject())).toBeUndefined();
+    await document.searchBindings(BF, iri('urn:person1'), v('p'), v('o'), undefined, { offset: 0, limit: 10 });
+    expect(lookUp(subject())).toHaveLength(4);
+    expect(lookUp([ iri('urn:person1'), v('p'), v('o'), iri('urn:g') ])).toEqual([]);
+    // Every row of the file is more than a lookup should produce at once.
+    await document.searchBindings(BF, v('s'), v('p'), v('o'), undefined, { offset: 0, limit: 100_000 });
+    expect(lookUp([ v('s'), v('p'), v('o'), DF.defaultGraph() ])).toBeUndefined();
+    await document.close();
+    expect(lookUp(subject())).toBeUndefined();
+  });
+
+  it('keeps every copy of a solution that several spellings produce in a filter join', async() => {
+    const document = await open(spellingsPath);
+    const patterns = [ patternOf(v('s'), v('p'), DF.literal('plain')) ];
+    const solutions = await drain(await document.openFilterJoin(BF, patterns, [
+      new Map([[ 's', iri('urn:x') ]]),
+      new Map([[ 'p', iri('urn:p') ]]),
+    ]));
+    expect(solutions.map(bindings => bindings.get(v('s'))!.value)).toEqual([ 'urn:x', 'urn:x' ]);
+    // A pattern that can not match in the file matches nothing for any group.
+    const named = [ patternOf(v('s'), v('p'), DF.literal('plain'), iri('urn:g')) ];
+    await expect(drain(await document.openFilterJoin(BF, named, [
+      new Map([[ 's', iri('urn:x') ]]),
+      new Map([[ 'p', iri('urn:p') ]]),
+    ]))).resolves.toEqual([]);
     await document.close();
   });
 

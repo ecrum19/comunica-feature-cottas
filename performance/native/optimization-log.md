@@ -2,13 +2,14 @@
 
 ## Status
 
-* **Phase:** 0–4 implemented and committed; Gate A measured (see below). Phase 5 in progress.
-* **Last CI run:** none yet. Pushing to `ecrum19/comunica-feature-cottas` is refused from the sandbox
-  (the Claude GitHub App is not installed for that repository), so the PR and its CI wait on that.
-* **In flight:** federation suite on WatDiv-10, both backends, cold and warm
-  (`performance/native/runs/federation-baseline.jsonl`).
-* **Next:** fill in the federation baseline; profile the slowest templates; evaluate a merge
-  (leapfrog) strategy for joins inside the executor, as suggested for WatDiv C3.
+* **Phase:** 5 (benchmarks and tuning). Phases 0–4 are committed; the native backend is the default on
+  this branch.
+* **Last CI run:** 46837027490 (push, commit 5779559): all tests green on Node 22/24/26, Linux and
+  macOS; head-only performance numbers, since no pull request exists yet. Creating the pull request
+  through the API is refused (HTTP 403); the user was asked to create it from the session.
+* **In flight:** 2,000-case differential run on the optimizations below.
+* **Next:** commit and push the optimizations; rerun the federation suite (cold and warm); compare the
+  CI totals once a pull request run exists.
 
 ## Gate A (Phase 3)
 
@@ -76,9 +77,33 @@ Each with the evidence that led to it.
 14. **DuckDB is already loaded lazily** (a Phase 6 item), with a dynamic import in `openCottasDocument`:
     the native backend never pays the 80–130 ms of loading DuckDB.
 
+## Federation baseline (Phase 5, WatDiv-10)
+
+`run-federation.sh`, one query process at a time, first instance of each template. All 100
+template × layout digests agree between DuckDB and native, cold and warm.
+
+| Layout | DuckDB cold | native cold | DuckDB warm | native warm |
+| --- | ---: | ---: | ---: | ---: |
+| single | 5.28 s | 6.96 s | 2.90 s | 0.62 s |
+| pred2 | 5.51 s | 12.2 s | 2.83 s | 5.77 s |
+| subj2 | 13.1 s | 12.7 s | 5.75 s | 3.79 s |
+| subj4 | 13.1 s | 16.8 s | 6.78 s | 6.21 s |
+| subj2+nt | 63.5 s | 64.9 s | 4.33 s | 1.69 s |
+
+Native is 4.7× faster warm on one file, but slower cold, and slower on `pred2` warm. Cold, a query
+decodes whole column chunks of 122,880 rows and made a string of every value; `pred2` sends one filter
+join whose pattern native evaluated unconstrained (deviation 7), 3.75 s against 0.37 s for F4.
+
 ## Attempts
 
-None yet; the loop starts once Gate B has passed.
+Warm times are medians of five runs in one process (`WARM=1`), on WatDiv-10 unless said otherwise.
+CI numbers follow once a pull request run exists.
 
-| # | Hypothesis | Change | Local effect | CI effect | Kept |
-| --- | --- | --- | --- | --- | --- |
+| # | Hypothesis | Change | Local effect | Kept |
+| --- | --- | --- | --- | --- |
+| 1 | Filter joins evaluated unconstrained explain `pred2` F4 (3.75 s) | Rows grouped as DuckDB groups its `VALUES`; each group evaluated once with its variables constrained to every spelling the rows give them; solutions mapped back to rows through a hash index; filter joins over several groups keep, per solution, the most copies any group found (equal to `EXISTS` semantics) | Bound joins: one evaluation per group instead of one per distinct row. Federation rerun pending | yes |
+| 2 | N3 parsing dominates new terms (Gate A miss: 0.62 ms for a bound-subject page) | Hand-written parse of simple terms (absolute IRIs, unescaped literals, plain blank nodes), N3 for the rest; equal to N3 on 44 edge cases and 5,000 random values, errors included | pending micro re-run | yes |
+| 3 | Cold queries are dominated by making a string of every decoded value (profile of cold L1: page decoding ~130 ms, GC 121 ms) | Values stay UTF-8 byte ranges; a string is made on first use and cached in the chunk; sortedness and duplicate checks compare bytes; strings made later count towards the cache budget | pending federation rerun | yes |
+| 4 | Warm C3 is dominated by index lookups: `searchValue` 22%, `tryRanges` 10% of the profile, about 2 µs per lookup | Run index on the leading column of a sorted row group (value → run of rows, built once per chunk); binary search over row groups when their statistics are ordered; second-chance eviction instead of re-inserting on every cache hit | C3 warm 477 → 291 ms | yes |
+| 5 | Comparing long IRIs unit by unit costs 143 ns | Native string comparison whenever either string has no code point from U+D800 (exact, since the two orders only differ between such units): 33–40 ns per comparison; plus a memo of leading-column runs per index, as a star looks the same subject up once per pattern | C3 warm 291 → 283 ms (174 ms in the next run) | yes |
+| 6 | Comunica's own joins over single patterns (merge join, index nested loop) could beat the in-source join (suggested by the user) | `joinPushDown` parameter; synchronous pattern lookups (`queryBindingsSynchronous`) for Comunica's index nested-loop join | Push-down off: total 740 ms against 262 ms on, C3 517 against 174 ms; with Comunica's index nested loop forced, C3 2,505 ms. Comunica's merge join needs `termOrder` in its own term order, which COTTAS byte order is not | push-down stays the default; the parameter and synchronous lookups are kept for federation |

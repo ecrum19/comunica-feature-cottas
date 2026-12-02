@@ -5,7 +5,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { ChunkCache } from '../../lib/native/ChunkCache';
 import type { IIndexKey } from '../../lib/native/SortedIndex';
 import { MissingChunk, SortedIndex, withChunks } from '../../lib/native/SortedIndex';
-import type { IColumnChunkData } from '../../lib/parquet/PageDecoder';
+import type { ColumnChunk } from '../../lib/parquet/ColumnChunk';
 import { ParquetFile } from '../../lib/parquet/ParquetFile';
 
 /** Triples with repeated subjects and predicates, odd characters, and language tags in every case. */
@@ -61,7 +61,7 @@ describe('SortedIndex', () => {
   });
 
   async function index(path: string, order: ('s' | 'p' | 'o')[] = [ 's', 'p', 'o' ]): Promise<SortedIndex> {
-    return new SortedIndex(await ParquetFile.open(path), order, new ChunkCache<IColumnChunkData>(1024 * 1024));
+    return new SortedIndex(await ParquetFile.open(path), order, new ChunkCache<ColumnChunk>(1024 * 1024));
   }
 
   /** The rows a lookup finds, read back as values of the index order's columns. */
@@ -70,7 +70,7 @@ describe('SortedIndex', () => {
     for (const range of await target.ranges(keys)) {
       const columns = await Promise.all(target.order.map(column => target.load(range.group, column)));
       for (let row = range.start; row < range.end; row++) {
-        const values = columns.map(chunk => chunk.values[chunk.ids[row]]);
+        const values = columns.map(chunk => chunk.valueAt(row)!);
         if (range.exact || keys.every((alternatives, depth) => alternatives.some(key =>
           key.prefix ? values[depth].startsWith(key.value) : values[depth] === key.value))) {
           found.push(values.join(' '));
@@ -142,18 +142,19 @@ describe('SortedIndex', () => {
     });
 
     it('reports data it needs again after the cache dropped it', async() => {
-      const cache = new ChunkCache<IColumnChunkData>(1024 * 1024);
+      const cache = new ChunkCache<ColumnChunk>(1024 * 1024);
       const target = new SortedIndex(await ParquetFile.open(sortedPath), [ 's', 'p', 'o' ], cache);
       const keys = [ exact('<urn:b>'), exact('<urn:p1>') ];
       await target.ranges(keys);
       cache.clear();
       // The row groups are known to be sorted, so the lookup itself is what needs the data.
       expect(target.tryRanges(keys, new Map())).toBeInstanceOf(MissingChunk);
+      expect(target.tryRanges([ exact('<urn:a>') ], new Map())).toBeInstanceOf(MissingChunk);
     });
 
     it('keeps the data it loaded for one lookup even if the cache cannot hold it', async() => {
       const file = await ParquetFile.open(sortedPath);
-      const target = new SortedIndex(file, [ 's', 'p', 'o' ], new ChunkCache<IColumnChunkData>(1));
+      const target = new SortedIndex(file, [ 's', 'p', 'o' ], new ChunkCache<ColumnChunk>(1));
       await expect(withChunks(loaded => target.tryRanges([ exact('<urn:b>') ], loaded))).resolves.not.toHaveLength(0);
     });
   });
@@ -201,6 +202,16 @@ describe('SortedIndex', () => {
     }
     const target = await index(path, [ 's', 'p', 'o' ]);
     await expect(target.isSorted(0, 2)).resolves.toBe(false);
+  });
+
+  it('forgets the runs of values once it has remembered too many', async() => {
+    const target = await index(sortedPath);
+    const known = await withChunks(loaded => target.tryLeadingRuns(exact('<urn:b>')[0], loaded));
+    expect(target.tryLeadingRuns(exact('<urn:b>')[0], new Map())).toBe(known);
+    for (let value = 0; value < 65_536; value++) {
+      await withChunks(loaded => target.tryLeadingRuns(exact(`<urn:missing${value}>`)[0], loaded));
+    }
+    expect(target.tryLeadingRuns(exact('<urn:b>')[0], new Map())).not.toBe(known);
   });
 
   it('reports its row groups', async() => {

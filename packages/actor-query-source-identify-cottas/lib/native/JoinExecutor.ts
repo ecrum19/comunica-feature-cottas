@@ -1,6 +1,6 @@
 import type { IJoinPlan } from './JoinPlanner';
 import type { IPreparedPattern, PatternMatcher, RowCheck, RowColumns, SlotValue } from './PatternMatcher';
-import { passes, valueAt } from './PatternMatcher';
+import { passes } from './PatternMatcher';
 import type { IRowRange, LoadedChunks } from './SortedIndex';
 import { MissingChunk, withChunks } from './SortedIndex';
 
@@ -302,7 +302,7 @@ function outputValue(
   row: number,
   column: keyof RowColumns,
 ): SlotValue {
-  const value = valueAt(columns[column]!, row);
+  const value = columns[column]!.valueAt(row);
   if (value === null && column !== 'g') {
     throw new TypeError(`COTTAS row ${prepared.index.firstRow(range.group) + row} has a non-string or null '${
       column}' value.`);
@@ -314,7 +314,7 @@ function outputValue(
 function rowKey(keyChecks: RowCheck[], columns: RowColumns, row: number): string | undefined {
   const values: string[] = [];
   for (const check of keyChecks) {
-    const value = valueAt(columns[check.column]!, row);
+    const value = columns[check.column]!.valueAt(row);
     if (value === null) {
       return undefined;
     }

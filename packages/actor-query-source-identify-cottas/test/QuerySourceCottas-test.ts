@@ -72,6 +72,38 @@ describe('QuerySourceCottas', () => {
       });
     });
 
+    it('should offer synchronous lookups when the document can answer them', async() => {
+      const searchBindingsSynchronous = jest.fn(() => [ BF.bindings() ]);
+      Object.assign(cottasDocument, { searchBindingsSynchronous });
+      const synchronous = new QuerySourceCottas('s', cottasDocument, DF, BF, 128, 8192);
+      await expect(synchronous.getSelectorShape()).resolves.toMatchObject({
+        children: [{ synchronous: true }, { children: [{ synchronous: true }]}],
+      });
+      const pattern = AF.createPattern(DF.variable('s'), DF.namedNode('p'), DF.variable('o'));
+      expect(synchronous.queryBindingsSynchronous(pattern, ctx)).toEqual([ BF.bindings() ]);
+      expect(searchBindingsSynchronous)
+        .toHaveBeenCalledWith(BF, pattern.subject, pattern.predicate, pattern.object, pattern.graph, {
+          unionDefaultGraph: false,
+        });
+      expect(synchronous.queryBindingsSynchronous(AF.createJoin([ pattern ]), ctx)).toBeUndefined();
+    });
+
+    it('should not offer synchronous lookups when the document can not answer them', async() => {
+      const pattern = AF.createPattern(DF.variable('s'), DF.namedNode('p'), DF.variable('o'));
+      expect(source.queryBindingsSynchronous(pattern, ctx)).toBeUndefined();
+      expect(JSON.stringify(await source.getSelectorShape())).not.toContain('synchronous');
+    });
+
+    it('should accept only patterns when joins are not pushed down', async() => {
+      const patterns = new QuerySourceCottas('p', cottasDocument, DF, BF, 128, 8192, undefined, false);
+      const shape = await patterns.getSelectorShape();
+      expect(shape).toEqual(patternShape);
+      expect(doesShapeAcceptOperation(shape, AF.createJoin([
+        AF.createPattern(DF.variable('a'), DF.namedNode('p'), DF.variable('b')),
+        AF.createPattern(DF.variable('b'), DF.namedNode('p'), DF.variable('c')),
+      ]))).toBe(false);
+    });
+
     it('should let Comunica push a basic graph pattern into the source', async() => {
       const shape = await source.getSelectorShape();
       const join = AF.createJoin([

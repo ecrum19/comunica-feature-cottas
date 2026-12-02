@@ -159,6 +159,7 @@ describe('ActorQuerySourceIdentifyCottas', () => {
           requestTime: 10,
           backend: 'native',
           cacheSize: 64,
+          joinPushDown: false,
         });
         const ret = await native.run({
           querySourceUnidentified: { type: 'cottas', value: FIXTURE },
@@ -168,6 +169,8 @@ describe('ActorQuerySourceIdentifyCottas', () => {
         expect(document).toBeInstanceOf(NativeCottasDocument);
         expect(native.backend).toBe('native');
         expect(native.cacheSize).toBe(64);
+        expect(native.joinPushDown).toBe(false);
+        await expect(ret.querySource.source.getSelectorShape()).resolves.toMatchObject({ type: 'operation' });
         const cache = sharedChunkCache(64);
         cache.set('probe', <any> {}, 60 * 1024 * 1024);
         expect(cache.estimatedSize).toBeLessThanOrEqual(64 * 1024 * 1024);

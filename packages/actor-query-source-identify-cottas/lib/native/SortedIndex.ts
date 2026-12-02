@@ -1,6 +1,6 @@
-import type { IColumnChunkData } from '../parquet/PageDecoder';
+import type { ColumnChunk } from '../parquet/ColumnChunk';
 import type { ParquetFile } from '../parquet/ParquetFile';
-import type { CottasColumn } from '../parquet/ParquetMetadata';
+import type { CottasColumn, IParquetColumnChunk } from '../parquet/ParquetMetadata';
 import { mayContain } from '../parquet/ParquetMetadata';
 import type { ChunkCache } from './ChunkCache';
 import { compareCodePoints, comparePrefix } from './CodePointOrder';
@@ -34,7 +34,7 @@ export interface IRowRange {
  * The cache may evict a chunk, or refuse one larger than its budget, before the operation that
  * loaded it gets to use it. Operations keep what they loaded here, so they always make progress.
  */
-export type LoadedChunks = Map<string, IColumnChunkData>;
+export type LoadedChunks = Map<string, ColumnChunk>;
 
 /** Returned by a synchronous attempt that needs a chunk that is not loaded yet. */
 export class MissingChunk {
@@ -69,6 +69,9 @@ export async function withChunks<T>(
   }
 }
 
+/** The most exact values whose runs an index remembers; see {@link SortedIndex.tryLeadingRuns}. */
+const LEADING_RUNS_SIZE = 65_536;
+
 /** Sortedness of a row group found to be false; see {@link SortedIndex.isSorted}. */
 const UNSORTED = -1;
 
@@ -88,15 +91,31 @@ export class SortedIndex {
   public readonly file: ParquetFile;
   /** The index order, most significant component first. */
   public readonly order: CottasColumn[];
-  private readonly cache: ChunkCache<IColumnChunkData>;
+  private readonly cache: ChunkCache<ColumnChunk>;
   /** Per row group, how many leading components are known to be sorted, or {@link UNSORTED}. */
   private readonly sortedDepth: Int8Array;
+  /**
+   * Whether the statistics of the leading column show the row groups in order: each group's exact
+   * maximum no greater than the next group's minimum. They then bound a binary search over groups.
+   */
+  private readonly groupsOrdered: boolean;
+  private readonly everyRow: IRowRange[];
+  /**
+   * The runs of the leading column found per exact value, which do not depend on the cache: in a star
+   * join, the same subject is looked up once for every pattern of the star.
+   */
+  private readonly leadingRuns = new Map<string, IRowRange[]>();
 
-  public constructor(file: ParquetFile, order: CottasColumn[], cache: ChunkCache<IColumnChunkData>) {
+  public constructor(file: ParquetFile, order: CottasColumn[], cache: ChunkCache<ColumnChunk>) {
     this.file = file;
     this.order = order;
     this.cache = cache;
     this.sortedDepth = new Int8Array(file.meta.rowGroups.length);
+    const chunks = file.meta.rowGroups.map(group => group.columns[order[0]]!);
+    this.groupsOrdered = chunks.every((chunk, index) => chunk.min !== undefined && chunk.max !== undefined &&
+      chunk.maxIsExact && (index === 0 || compareCodePoints(chunks[index - 1].max!, chunk.min) <= 0));
+    this.everyRow = file.meta.rowGroups
+      .map((group, index) => ({ group: index, start: 0, end: group.numRows, exact: true }));
   }
 
   /** The number of rows in a row group. */
@@ -111,8 +130,7 @@ export class SortedIndex {
 
   /** Every row of the file, as one run per row group. */
   public allRows(): IRowRange[] {
-    return this.file.meta.rowGroups
-      .map((group, index) => ({ group: index, start: 0, end: group.numRows, exact: true }));
+    return this.everyRow;
   }
 
   /** The key of a chunk in the shared cache, unique to this version of this file. */
@@ -121,16 +139,22 @@ export class SortedIndex {
   }
 
   /** A chunk if it is loaded, without waiting. */
-  public peekChunk(group: number, column: CottasColumn, loaded: LoadedChunks): IColumnChunkData | undefined {
+  public peekChunk(group: number, column: CottasColumn, loaded: LoadedChunks): ColumnChunk | undefined {
     const key = this.chunkKey(group, column);
-    return loaded.get(key) ?? this.cache.get(key);
+    const chunk = loaded.get(key) ?? this.cache.get(key);
+    // Strings made from a chunk's values since it was last used count towards the cache budget now.
+    const growth = chunk?.takeGrowth();
+    if (growth) {
+      this.cache.grow(key, growth);
+    }
+    return chunk;
   }
 
   /** Load a chunk through the shared cache. */
-  public async load(group: number, column: CottasColumn): Promise<IColumnChunkData> {
+  public async load(group: number, column: CottasColumn): Promise<ColumnChunk> {
     return this.cache.getOrLoad(this.chunkKey(group, column), async() => {
       const value = await this.file.readColumnChunk(group, column);
-      return { value, size: estimateSize(value) };
+      return { value, size: value.baseSize };
     });
   }
 
@@ -148,21 +172,30 @@ export class SortedIndex {
    * leave the next component unsorted. Runs come back in file order.
    */
   public tryRanges(keys: IIndexKey[][], loaded: LoadedChunks): IRowRange[] | MissingChunk {
-    let current = this.allRows();
-    for (const [ depth, alternatives ] of keys.entries()) {
+    if (keys.length === 0) {
+      return this.allRows();
+    }
+    let current: IRowRange[] = [];
+    // Row groups that could not be searched are scanned once, however many alternatives they hold.
+    const scanned = new Set<number>();
+    for (const key of keys[0]) {
+      const runs = this.tryLeadingRuns(key, loaded);
+      if (runs instanceof MissingChunk) {
+        return runs;
+      }
+      for (const range of runs) {
+        if (!range.exact) {
+          if (scanned.has(range.group)) {
+            continue;
+          }
+          scanned.add(range.group);
+        }
+        current.push(range);
+      }
+    }
+    for (let depth = 1; depth < keys.length; depth++) {
       const next: IRowRange[] = [];
       for (const range of current) {
-        // Statistics describe the leading column, so they can rule out whole row groups.
-        const candidates = depth === 0 ?
-          alternatives.filter(key => mayContain(
-            this.file.meta.rowGroups[range.group].columns[this.order[0]]!,
-            key.value,
-            !key.prefix,
-          )) :
-          alternatives;
-        if (candidates.length === 0) {
-          continue;
-        }
         const sorted = range.exact && this.tryIsSorted(range.group, depth + 1, loaded);
         if (sorted instanceof MissingChunk) {
           return sorted;
@@ -175,7 +208,7 @@ export class SortedIndex {
         if (!chunk) {
           return new MissingChunk(this, range.group, this.order[depth]);
         }
-        for (const key of candidates) {
+        for (const key of keys[depth]) {
           const start = key.prefix ?
             searchPrefix(chunk, range.start, range.end, key.value, false) :
             searchValue(chunk, range.start, range.end, key.value, false);
@@ -194,6 +227,92 @@ export class SortedIndex {
       current;
   }
 
+  /**
+   * The runs of rows whose leading component matches one key, or the whole row groups that could not
+   * be searched for it. Exact keys are remembered, bounded by dropping all of them at once.
+   */
+  public tryLeadingRuns(key: IIndexKey, loaded: LoadedChunks): IRowRange[] | MissingChunk {
+    const known = key.prefix ? undefined : this.leadingRuns.get(key.value);
+    if (known) {
+      return known;
+    }
+    const runs: IRowRange[] = [];
+    for (const group of this.candidateGroups(key)) {
+      const sorted = this.tryIsSorted(group, 1, loaded);
+      if (sorted instanceof MissingChunk) {
+        return sorted;
+      }
+      if (!sorted) {
+        runs.push({ group, start: 0, end: this.groupSize(group), exact: false });
+        continue;
+      }
+      const chunk = this.peekChunk(group, this.order[0], loaded);
+      if (!chunk) {
+        return new MissingChunk(this, group, this.order[0]);
+      }
+      if (key.prefix) {
+        const start = searchPrefix(chunk, 0, this.groupSize(group), key.value, false);
+        const end = searchPrefix(chunk, start, this.groupSize(group), key.value, true);
+        if (start < end) {
+          runs.push({ group, start, end, exact: true });
+        }
+      } else {
+        // Equal values of a sorted leading column form one run, found through the chunk's index.
+        const run = chunk.runOf(key.value);
+        if (run) {
+          runs.push({ group, start: run[0], end: run[1], exact: true });
+        }
+      }
+    }
+    if (!key.prefix) {
+      if (this.leadingRuns.size >= LEADING_RUNS_SIZE) {
+        this.leadingRuns.clear();
+      }
+      this.leadingRuns.set(key.value, runs);
+    }
+    return runs;
+  }
+
+  /**
+   * The row groups whose statistics allow them to hold `key` in their leading column.
+   *
+   * When the statistics show the row groups in order, as in any sorted file, the first candidate is
+   * found by binary search and the candidates end at the first group that starts after the key.
+   * Otherwise every group is checked.
+   */
+  public candidateGroups(key: IIndexKey): number[] {
+    const groups = this.file.meta.rowGroups;
+    const column = this.order[0];
+    const candidates: number[] = [];
+    if (!this.groupsOrdered) {
+      for (const [ group, rowGroup ] of groups.entries()) {
+        if (mayContain(rowGroup.columns[column]!, key.value, !key.prefix)) {
+          candidates.push(group);
+        }
+      }
+      return candidates;
+    }
+    // Groups wholly before the key form a prefix of the file: skip it by binary search.
+    let low = 0;
+    let high = groups.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (endsBefore(groups[middle].columns[column]!, key)) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    for (let group = low; group < groups.length; group++) {
+      const chunk = groups[group].columns[column]!;
+      if (!mayContain(chunk, key.value, !key.prefix)) {
+        break;
+      }
+      candidates.push(group);
+    }
+    return candidates;
+  }
+
   /** Whether the first `depth` components of a row group are sorted; see {@link tryIsSorted}. */
   public async isSorted(group: number, depth: number): Promise<boolean> {
     return withChunks(loaded => this.tryIsSorted(group, depth, loaded));
@@ -209,7 +328,7 @@ export class SortedIndex {
   public tryIsSorted(group: number, depth: number, loaded: LoadedChunks): boolean | MissingChunk {
     while (this.sortedDepth[group] !== UNSORTED && this.sortedDepth[group] < depth) {
       const level = this.sortedDepth[group];
-      const chunks: IColumnChunkData[] = [];
+      const chunks: ColumnChunk[] = [];
       for (const column of this.order.slice(0, level + 1)) {
         const chunk = this.peekChunk(group, column, loaded);
         if (!chunk) {
@@ -227,9 +346,10 @@ export class SortedIndex {
  * Whether the last of `chunks` is non-decreasing within every run of rows the others agree on.
  * The others must already be known to be sorted.
  */
-function isSortedLevel(chunks: IColumnChunkData[]): boolean {
+function isSortedLevel(chunks: ColumnChunk[]): boolean {
   const level = chunks.length - 1;
-  const { values, ids } = chunks[level];
+  const chunk = chunks[level];
+  const { ids } = chunk;
   if (ids.length > 0 && ids[0] < 0) {
     return false;
   }
@@ -244,7 +364,7 @@ function isSortedLevel(chunks: IColumnChunkData[]): boolean {
       for (let index = 0; index < level && samePrefix; index++) {
         samePrefix = sameValue(chunks[index], row - 1, row);
       }
-      if (samePrefix && compareCodePoints(values[previous], values[id]) > 0) {
+      if (samePrefix && chunk.compare(previous, id) > 0) {
         return false;
       }
     }
@@ -253,23 +373,21 @@ function isSortedLevel(chunks: IColumnChunkData[]): boolean {
 }
 
 /** Whether two rows of a chunk hold the same value; distinct ids may still name equal strings. */
-function sameValue(chunk: IColumnChunkData, row: number, other: number): boolean {
-  const left = chunk.ids[row];
-  const right = chunk.ids[other];
-  return left === right || chunk.values[left] === chunk.values[right];
+function sameValue(chunk: ColumnChunk, row: number, other: number): boolean {
+  return chunk.equal(chunk.ids[row], chunk.ids[other]);
 }
 
 /**
  * Within sorted rows `[start, end)`, the first row whose value is not below `key`, or with `after`,
  * the first row whose value is above it.
  */
-function searchValue(chunk: IColumnChunkData, start: number, end: number, key: string, after: boolean): number {
-  const { values, ids } = chunk;
+function searchValue(chunk: ColumnChunk, start: number, end: number, key: string, after: boolean): number {
+  const { ids } = chunk;
   let low = start;
   let high = end;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    const comparison = compareCodePoints(values[ids[middle]], key);
+    const comparison = compareCodePoints(chunk.value(ids[middle]), key);
     if (comparison < 0 || (after && comparison === 0)) {
       low = middle + 1;
     } else {
@@ -280,13 +398,13 @@ function searchValue(chunk: IColumnChunkData, start: number, end: number, key: s
 }
 
 /** Like {@link searchValue}, treating every value that starts with `prefix` as equal to it. */
-function searchPrefix(chunk: IColumnChunkData, start: number, end: number, prefix: string, after: boolean): number {
-  const { values, ids } = chunk;
+function searchPrefix(chunk: ColumnChunk, start: number, end: number, prefix: string, after: boolean): number {
+  const { ids } = chunk;
   let low = start;
   let high = end;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    const comparison = comparePrefix(values[ids[middle]], prefix);
+    const comparison = comparePrefix(chunk.value(ids[middle]), prefix);
     if (comparison < 0 || (after && comparison === 0)) {
       low = middle + 1;
     } else {
@@ -297,13 +415,9 @@ function searchPrefix(chunk: IColumnChunkData, start: number, end: number, prefi
 }
 
 /**
- * Estimate the memory a decoded chunk occupies: V8 stores a string in up to two bytes per character
- * plus a header, each value costs a pointer, and each row four bytes of ids.
+ * Whether every value of a chunk sorts before `key`, and every value starting with it for a prefix,
+ * judging by the chunk's exact maximum.
  */
-function estimateSize(chunk: IColumnChunkData): number {
-  let size = 4 * chunk.ids.length + 8 * chunk.values.length;
-  for (const value of chunk.values) {
-    size += 2 * value.length + 16;
-  }
-  return size;
+function endsBefore(chunk: IParquetColumnChunk, key: IIndexKey): boolean {
+  return compareCodePoints(chunk.max!, key.value) < 0;
 }

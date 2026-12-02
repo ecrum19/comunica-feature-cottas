@@ -1,7 +1,7 @@
 import type * as RDF from '@rdfjs/types';
 import type { ICottasGraphOptions, ICottasJoinPattern } from '../CottasDocument';
 import type { CottasTermCodec, CottasTermMatch } from '../CottasTerms';
-import type { IColumnChunkData } from '../parquet/PageDecoder';
+import type { ColumnChunk } from '../parquet/ColumnChunk';
 import type { CottasColumn } from '../parquet/ParquetMetadata';
 import type { IIndexKey, IRowRange, LoadedChunks, SortedIndex } from './SortedIndex';
 import { MissingChunk } from './SortedIndex';
@@ -17,14 +17,14 @@ export type SlotValue = string | null | undefined;
 
 /** A condition one row must meet, on the value of one column. */
 export type RowCheck =
-  | { kind: 'oneOf'; column: CottasColumn; values: string[] }
+  | { kind: 'oneOf'; column: CottasColumn; values: Set<string> }
   | { kind: 'language'; column: CottasColumn; spellings: { lexical: string; folded: string }[] }
   | { kind: 'slot'; column: CottasColumn; slot: number }
   | { kind: 'sameAs'; column: CottasColumn; other: CottasColumn }
   | { kind: 'null' | 'notNull'; column: CottasColumn };
 
 /** The decoded columns of one row group that a pattern reads. */
-export type RowColumns = Partial<Record<CottasColumn, IColumnChunkData>>;
+export type RowColumns = Partial<Record<CottasColumn, ColumnChunk>>;
 
 /**
  * A triple pattern compiled against the indexes of a document, for one set of bound variables.
@@ -177,7 +177,9 @@ export class PatternMatcher {
       } else {
         // The run of a lexical prefix holds other tags and cases too, so its check stays, and the
         // components after it are not sorted within the run.
-        keys.push(position.match!.spellings.map(({ lexical }) => ({ value: lexical, prefix: true })));
+        // Spellings that differ only in their tag share a lexical prefix, which is looked up once.
+        const lexicals = new Set(position.match!.spellings.map(({ lexical }) => lexical));
+        keys.push([ ...lexicals ].map(value => ({ value, prefix: true })));
         break;
       }
       covered.add(positionChecks[positions.indexOf(position)]);
@@ -265,10 +267,10 @@ export class PatternMatcher {
  */
 export function passes(checks: RowCheck[], columns: RowColumns, row: number, slots: SlotValue[]): boolean {
   for (const check of checks) {
-    const value = valueAt(columns[check.column]!, row);
+    const value = columns[check.column]!.valueAt(row);
     switch (check.kind) {
       case 'oneOf':
-        if (value === null || !check.values.includes(value)) {
+        if (value === null || !check.values.has(value)) {
           return false;
         }
         break;
@@ -284,7 +286,7 @@ export function passes(checks: RowCheck[], columns: RowColumns, row: number, slo
         }
         break;
       case 'sameAs':
-        if (value === null || value !== valueAt(columns[check.other]!, row)) {
+        if (value === null || value !== columns[check.other]!.valueAt(row)) {
           return false;
         }
         break;
@@ -302,12 +304,6 @@ export function passes(checks: RowCheck[], columns: RowColumns, row: number, slo
   return true;
 }
 
-/** The value of a row in a decoded column, or null. */
-export function valueAt(chunk: IColumnChunkData, row: number): string | null {
-  const id = chunk.ids[row];
-  return id < 0 ? null : chunk.values[id];
-}
-
 /** The check that keeps rows whose value at a bound position matches it. */
 function positionCheck(position: IBoundPosition): RowCheck {
   if (position.slot !== undefined) {
@@ -315,7 +311,7 @@ function positionCheck(position: IBoundPosition): RowCheck {
   }
   const match = position.match!;
   return match.kind === 'exact' ?
-      { kind: 'oneOf', column: position.column, values: match.encodings } :
+      { kind: 'oneOf', column: position.column, values: new Set(match.encodings) } :
       { kind: 'language', column: position.column, spellings: match.spellings };
 }
 
@@ -332,7 +328,7 @@ function columnsOf(checks: RowCheck[], outputs: CottasColumn[]): CottasColumn[] 
 }
 
 /** A key identifying a term, cheaper to build than its serialization. */
-export function termKey(term: RDF.Term): string {
+function termKey(term: RDF.Term): string {
   if (term.termType === 'Literal') {
     return `"${term.language}\u0001${term.direction ?? ''}\u0001${term.datatype.value}\u0001${term.value}`;
   }

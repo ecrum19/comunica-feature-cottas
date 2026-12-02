@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   * Patterns are answered by binary search over the sorted index files, whose sortedness is checked rather than trusted, so counts and pages need no scan
   * Basic graph patterns are joined by a pipelined index nested-loop join over the indexes, with a hash join where no index applies
   * Decoded data is cached across queries and files within the new `cacheSize` parameter, defaulting to `512` MB
+  * A block of pushed bindings is evaluated once per group of bindings that bind the same variables, as the DuckDB backend does
+  * Patterns whose data is cached can be looked up synchronously, for Comunica's index nested-loop join
+* `joinPushDown` parameter, defaulting to `true`, to let the engine join single patterns itself instead
+* Simple terms are parsed without the N3 parser, for both backends
 * Micro-benchmarks of single document operations in `performance/native`
 
 ### Changed

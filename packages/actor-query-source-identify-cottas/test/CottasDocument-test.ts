@@ -18,7 +18,7 @@ import { openCottasDocument } from '../lib/CottasDocument';
 import { ChunkCache } from '../lib/native/ChunkCache';
 import { NativeCottasDocument } from '../lib/native/NativeCottasDocument';
 import { MissingChunk, SortedIndex } from '../lib/native/SortedIndex';
-import type { IColumnChunkData } from '../lib/parquet/PageDecoder';
+import type { ColumnChunk } from '../lib/parquet/ColumnChunk';
 import { ParquetFile } from '../lib/parquet/ParquetFile';
 
 const DF = new DataFactory<RDF.BaseQuad>();
@@ -1052,7 +1052,7 @@ describe('CottasDocument', () => {
 
   // These tests look into how the native backend works, and pin down what the DuckDB tests above do for it.
   describe('native internals', () => {
-    const openNative = async(path: string, cache?: ChunkCache<IColumnChunkData>): Promise<CottasDocument> =>
+    const openNative = async(path: string, cache?: ChunkCache<ColumnChunk>): Promise<CottasDocument> =>
       openCottasDocument(path, DF, { backend: 'native', cache });
     const patternOf = (subject: RDF.Term, predicate: RDF.Term, object: RDF.Term, graph: RDF.Term = DF.defaultGraph()) =>
       ({ subject, predicate, object, graph });
@@ -1184,7 +1184,7 @@ describe('CottasDocument', () => {
     });
 
     it('shares decoded data across documents through one cache', async() => {
-      const cache = new ChunkCache<IColumnChunkData>(1024 * 1024);
+      const cache = new ChunkCache<ColumnChunk>(1024 * 1024);
       const first = await openNative(chainPath, cache);
       const second = await openNative(chainPath, cache);
       const read = jest.spyOn(ParquetFile.prototype, 'readColumnChunk');

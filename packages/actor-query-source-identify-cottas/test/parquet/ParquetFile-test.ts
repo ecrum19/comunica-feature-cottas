@@ -83,12 +83,12 @@ describe('ParquetFile', () => {
     for (const [ group, rowGroup ] of file.meta.rowGroups.entries()) {
       const chunks = await Promise.all(file.meta.columns.map(column => file.readColumnChunk(group, column)));
       for (let row = 0; row < rowGroup.numRows; row++) {
-        rows.push(chunks.map(chunk => chunk.ids[row] < 0 ? null : chunk.values[chunk.ids[row]]));
+        rows.push(chunks.map(chunk => chunk.valueAt(row)));
       }
       // Statistics are bounds: every value of a chunk must be one it may contain.
       for (const [ index, column ] of file.meta.columns.entries()) {
         const chunk = rowGroup.columns[column]!;
-        for (const value of chunks[index].values) {
+        for (const value of Array.from({ length: chunks[index].count }, (_, id) => chunks[index].value(id))) {
           expect(mayContain(chunk, value, true)).toBe(true);
         }
       }

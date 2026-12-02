@@ -1,5 +1,5 @@
 import { gzipSync } from 'node:zlib';
-import type { IColumnChunkData } from '../../lib/parquet/PageDecoder';
+import type { ColumnChunk } from '../../lib/parquet/ColumnChunk';
 import { decodeColumnChunk } from '../../lib/parquet/PageDecoder';
 import { ParquetCodec } from '../../lib/parquet/ParquetMetadata';
 import { bitPackedRun, deltaByteArray, plainByteArray, rleRun } from '../mocks/ParquetEncoder';
@@ -28,7 +28,7 @@ function dataPageV1(count: number, encoding: number, values: number[], levels?: 
 }
 
 /** The rows of a decoded chunk as strings, null for null. */
-const rows = (data: IColumnChunkData): (string | null)[] => [ ...data.ids ].map(id => id < 0 ? null : data.values[id]);
+const rows = (data: ColumnChunk): (string | null)[] => [ ...data.ids ].map((_id, row) => data.valueAt(row));
 
 describe('decodeColumnChunk', () => {
   it('decodes a dictionary, dictionary-encoded rows, and rows a writer fell back to plain values for', () => {
@@ -52,7 +52,8 @@ describe('decodeColumnChunk', () => {
       '<urn:d>',
     ]);
     // Equal consecutive values of the fallback page are stored once.
-    expect(data.values).toEqual([ '<urn:a>', '<urn:b>', '<urn:c>', '<urn:d>' ]);
+    expect(Array.from({ length: data.count }, (_, id) => data.value(id)))
+      .toEqual([ '<urn:a>', '<urn:b>', '<urn:c>', '<urn:d>' ]);
   });
 
   it('decodes required columns, which have no definition levels', () => {
