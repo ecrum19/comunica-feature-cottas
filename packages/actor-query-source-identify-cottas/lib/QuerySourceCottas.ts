@@ -44,6 +44,7 @@ export class QuerySourceCottas implements IQuerySource {
     maxBufferSize: number,
     pageSize: number,
     requestTime?: number,
+    joinPushDown = true,
   ) {
     this.cottasPath = cottasPath;
     this.referenceValue = cottasPath;
@@ -74,22 +75,28 @@ export class QuerySourceCottas implements IQuerySource {
       // Bind joins may push a block of bindings along with an operation; see queryBindings.
       joinBindings: true,
       filterBindings: true,
+      // Index nested-loop joins look patterns up one binding at a time, if the document can do so
+      // without waiting; see queryBindingsSynchronous.
+      ...this.cottasDocument.searchBindingsSynchronous ? { synchronous: true } : {},
     };
     // A join of patterns is accepted as well, so that a basic graph pattern reaches the source
-    // whole and can be answered by one SQL query instead of a lookup per binding.
-    this.selectorShape = {
-      type: 'disjunction',
-      children: [
-        patternShape,
+    // whole and is answered by one join of the document instead of a lookup per binding. Without
+    // it, the engine plans and executes every join itself, over single patterns.
+    this.selectorShape = joinPushDown ?
         {
-          type: 'operation',
-          operation: { operationType: 'type', type: Algebra.Types.JOIN },
-          children: [ patternShape ],
-          joinBindings: true,
-          filterBindings: true,
-        },
-      ],
-    };
+          type: 'disjunction',
+          children: [
+            patternShape,
+            {
+              type: 'operation',
+              operation: { operationType: 'type', type: Algebra.Types.JOIN },
+              children: [ patternShape ],
+              joinBindings: true,
+              filterBindings: true,
+            },
+          ],
+        } :
+      patternShape;
   }
 
   /**
@@ -235,6 +242,20 @@ export class QuerySourceCottas implements IQuerySource {
         undefined;
     }
     return skolemized;
+  }
+
+  public queryBindingsSynchronous(operation: Algebra.Operation, context: IActionContext): RDF.Bindings[] | undefined {
+    if (!isKnownOperation(operation, Algebra.Types.PATTERN) || !this.cottasDocument.searchBindingsSynchronous) {
+      return undefined;
+    }
+    return this.cottasDocument.searchBindingsSynchronous(
+      this.bindingsFactory,
+      operation.subject,
+      operation.predicate,
+      operation.object,
+      operation.graph,
+      { unionDefaultGraph: Boolean(context.get(KeysQueryOperation.unionDefaultGraph)) },
+    );
   }
 
   public queryQuads(

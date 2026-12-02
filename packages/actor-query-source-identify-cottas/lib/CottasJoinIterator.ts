@@ -3,7 +3,13 @@ import { MetadataValidationState } from '@comunica/utils-metadata';
 import type * as RDF from '@rdfjs/types';
 import type { BufferedIteratorOptions } from 'asynciterator';
 import { BufferedIterator } from 'asynciterator';
-import type { CottasDocument, ICottasGraphOptions, ICottasJoinCursor, ICottasJoinPattern } from './CottasDocument';
+import type {
+  CottasDocument,
+  ICottasCountResult,
+  ICottasGraphOptions,
+  ICottasJoinCursor,
+  ICottasJoinPattern,
+} from './CottasDocument';
 
 /**
  * Iterates over a basic graph pattern that was pushed down into COTTAS as a single join.
@@ -34,7 +40,19 @@ export class CottasJoinIterator extends BufferedIterator<RDF.Bindings> {
     this.patterns = patterns;
     this.options = { unionDefaultGraph: options.unionDefaultGraph };
 
-    this.cottasDocument.countJoin(patterns, this.options)
+    let count: Promise<ICottasCountResult>;
+    if (this.cottasDocument.openCountedJoin) {
+      // One evaluation answers both the count and the bindings.
+      const counted = this.cottasDocument.openCountedJoin(bindingsFactory, patterns, this.options);
+      this.cursor = counted.then(({ cursor }) => cursor);
+      this.cursor.catch(() => {
+        // A failure to open is reported through the count below.
+      });
+      count = counted.then(async({ count: total }) => total);
+    } else {
+      count = this.cottasDocument.countJoin(patterns, this.options);
+    }
+    count
       .then(({ totalCount, hasExactCount }) => {
         this.setProperty('metadata', {
           state: new MetadataValidationState(),

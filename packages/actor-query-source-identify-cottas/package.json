@@ -35,10 +35,21 @@
     "lib/**/*.js",
     "lib/**/*.js.map"
   ],
+  "engines": {
+    "node": ">=22.15"
+  },
   "scripts": {
     "build": "npm run build:ts && npm run build:components",
     "build:ts": "node \"../../node_modules/typescript/bin/tsc\"",
     "build:components": "componentsjs-generator"
+  },
+  "peerDependencies": {
+    "@duckdb/node-api": "^1.5.5-r.4"
+  },
+  "peerDependenciesMeta": {
+    "@duckdb/node-api": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@comunica/bus-http-invalidate": "^5.5.0",
@@ -50,9 +61,11 @@
     "@comunica/utils-algebra": "^5.5.0",
     "@comunica/utils-bindings-factory": "^5.5.0",
     "@comunica/utils-metadata": "^5.5.0",
-    "@duckdb/node-api": "^1.5.5-r.4",
     "@rdfjs/types": "*",
     "asynciterator": "^3.10.0",
     "n3": "^2.2.5"
+  },
+  "devDependencies": {
+    "@duckdb/node-api": "^1.5.5-r.4"
   }
 }
