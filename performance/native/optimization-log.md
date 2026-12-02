@@ -137,6 +137,35 @@ With `cacheSize` 1024, measured but not made the default since that is the plan'
 10.4, the WatDiv-100 total is 1,672 ms, no template is slower than 1.25 × DuckDB + 20 ms, and the
 peak RSS is 1.79 GB, below 2 GB; BSBM-10k takes 135 ms.
 
+## Joins in the source against single patterns (`joinPushDown`)
+
+The final code with the default `joinPushDown: true`, where a basic graph pattern reaches the source
+whole and the native backend plans and joins it, against `joinPushDown: false`, where only single
+patterns reach it and Comunica plans and joins them with its own actors. Same session, default 512 MB
+cache; DuckDB is `master`. Totals sum the mean time of each query template, computed alike for all
+three from the jbr output. Every query returns the same results in all three.
+
+| Benchmark | DuckDB | joins in the source | single patterns |
+| --- | ---: | ---: | ---: |
+| WatDiv-10 | 2,571 ms (median 77.2, C3 708) | 326 ms (4.0, C3 240) | 898 ms (6.8, C3 730) |
+| WatDiv-100 | 9,368 ms (134, C3 5,993) | 5,145 ms (11.0, C3 3,176) | 35,136 ms (26.3, C3 33,130) |
+| BSBM-1k | 3,104 ms (207, Q8 972) | 58 ms (4.6, Q5 13) | 88 ms (7.8, Q5 16) |
+| BSBM-10k | 4,901 ms (280, Q8 1,773) | 379 ms (12.9, Q1 120) | 390 ms (17.7, Q5 125) |
+
+Federation suite, WatDiv-10, native in both modes:
+
+| Layout | DuckDB cold / warm | joins in the source, cold / warm | single patterns, cold / warm |
+| --- | ---: | ---: | ---: |
+| single | 4.74 / 2.48 s | 3.56 / 0.23 s | 4.52 / 0.68 s |
+| pred2 | 5.28 / 2.59 s | 4.45 / 0.46 s | 5.09 / 0.69 s |
+| subj2 | 10.17 / 5.14 s | 5.83 / 1.47 s | 6.25 / 1.03 s |
+| subj4 | 11.43 / 6.40 s | 7.76 / 1.98 s | 6.76 / 1.31 s |
+| subj2+nt | 66.03 / 4.41 s | 56.36 / 1.40 s | 59.40 / 1.38 s |
+
+Joining in the source wins on every CI benchmark, most on large stars (C3). Single patterns win warm
+on subject partitions, mainly F5 (`subj4`: 595 against 49 ms) and S1 (102 against 51 ms), where a
+pattern matches every partition and Comunica plans across them better than one join pushed into each.
+
 ## Attempts
 
 Warm times are medians of five runs in one process (`WARM=1`), on WatDiv-10 unless said otherwise.
