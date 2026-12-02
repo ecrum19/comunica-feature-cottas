@@ -4,6 +4,16 @@ import { Parser, Writer } from 'n3';
 
 const TERM_PREFIX = '<urn:comunica:cottas:subject> <urn:comunica:cottas:predicate> ';
 const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
+/**
+ * The terms {@link CottasTermCodec.parseTerms} builds without the N3 parser, each a subset of what N3
+ * accepts in N-Triples: absolute IRIs without escapes or forbidden characters, literals without
+ * escapes, with an optional language tag without a base direction or an absolute datatype IRI, and
+ * blank node labels made of ASCII name characters.
+ */
+const IRI_BODY = '[A-Za-z][\\d+.A-Za-z-]*:[^\\x00-\\x20"<>\\\\^`{|}]*';
+const SIMPLE_IRI = new RegExp(`^<${IRI_BODY}>$`, 'u');
+const SIMPLE_LITERAL = new RegExp(`^"([^"\\\\\\r\\n]*)"(?:@([A-Za-z]+(?:-[\\dA-Za-z]+)*)|\\^\\^<(${IRI_BODY})>)?$`, 'u');
+const SIMPLE_BLANK_NODE = /^_:[\w](?:[\w.-]*[\w-])?$/u;
 
 /** How stored values are compared against one RDF term; see {@link CottasTermCodec.match}. */
 export type CottasTermMatch =
@@ -119,9 +129,61 @@ export class CottasTermCodec {
    * rather than per row.
    */
   public parseTerms(values: string[]): Map<string, RDF.Term> {
-    const unique = [ ...new Set(values) ];
-    const quads = this.parseStatements(unique.map(value => `${TERM_PREFIX}${value} .`).join('\n'), unique.length);
-    return new Map(unique.map((value, index): [string, RDF.Term] => [ value, quads[index].object ]));
+    const terms = new Map<string, RDF.Term>();
+    const remaining = new Set<string>();
+    for (const value of values) {
+      if (!terms.has(value)) {
+        const term = this.parseSimpleTerm(value);
+        if (term) {
+          terms.set(value, term);
+        } else {
+          remaining.add(value);
+        }
+      }
+    }
+    if (remaining.size > 0) {
+      const unique = [ ...remaining ];
+      const quads = this.parseStatements(unique.map(value => `${TERM_PREFIX}${value} .`).join('\n'), unique.length);
+      for (const [ index, value ] of unique.entries()) {
+        terms.set(value, quads[index].object);
+      }
+    }
+    return terms;
+  }
+
+  /**
+   * Parse a term that needs no unescaping and has no edge case, or return undefined.
+   *
+   * Nearly every stored value is such a term: an absolute IRI, a literal with at most a language tag
+   * or a datatype, or a plain blank node label. Building it directly costs a regular expression where
+   * the N3 parser costs a full tokenizer pass. Anything else, including every value N3 would reject,
+   * is left to N3, so both paths produce exactly the same terms and errors.
+   */
+  private parseSimpleTerm(value: string): RDF.Term | undefined {
+    switch (value.codePointAt(0)) {
+      // <
+      case 0x3C:
+        return SIMPLE_IRI.test(value) ? this.dataFactory.namedNode(value.slice(1, -1)) : undefined;
+      // "
+      case 0x22: {
+        const match = SIMPLE_LITERAL.exec(value);
+        if (!match) {
+          return undefined;
+        }
+        const [ , lexical, language, datatype ] = match;
+        if (language !== undefined) {
+          return this.dataFactory.literal(lexical, language);
+        }
+        return datatype === undefined ?
+          this.dataFactory.literal(lexical) :
+          this.dataFactory.literal(lexical, this.dataFactory.namedNode(datatype));
+      }
+      // _
+      case 0x5F:
+        return SIMPLE_BLANK_NODE.test(value) ? this.dataFactory.blankNode(value.slice(2)) : undefined;
+      default:
+        return undefined;
+    }
   }
 }
 
